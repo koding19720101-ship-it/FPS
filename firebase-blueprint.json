@@ -1,0 +1,256 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "Free-for-all multiplayer FPS lobby and match state",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$",
+          "description": "6-character uppercase room invite code"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 36,
+          "description": "Display name of the room"
+        },
+        "hostId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the current room host"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["lobby", "playing", "ended"],
+          "description": "Current match status"
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether room appears in public browser list"
+        },
+        "maxPlayers": {
+          "type": "number",
+          "description": "Maximum allowed players (2 to 8)"
+        },
+        "targetKills": {
+          "type": "number",
+          "description": "Kills needed to win FFA match"
+        },
+        "playerCount": {
+          "type": "number",
+          "description": "Active human players in room"
+        },
+        "botCount": {
+          "type": "number",
+          "description": "Optional bot count configured by host (0 to 6)"
+        },
+        "roundNumber": {
+          "type": "number",
+          "description": "Current round number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp"
+        }
+      },
+      "required": [
+        "roomCode",
+        "name",
+        "hostId",
+        "status",
+        "isPublic",
+        "maxPlayers",
+        "targetKills",
+        "playerCount",
+        "botCount",
+        "roundNumber",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomPlayer": {
+      "title": "RoomPlayer",
+      "description": "Player membership, loadout, score, and fallback kinematic state inside a room",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "weaponId": {
+          "type": "string",
+          "enum": ["ak47", "m4a1", "mp5", "m870", "awp"]
+        },
+        "kills": { "type": "number" },
+        "deaths": { "type": "number" },
+        "hp": { "type": "number" },
+        "posX": { "type": "number" },
+        "posY": { "type": "number" },
+        "posZ": { "type": "number" },
+        "yaw": { "type": "number" },
+        "pitch": { "type": "number" },
+        "moveState": {
+          "type": "string",
+          "enum": ["idle", "run", "slide", "air", "dead"]
+        },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "roomId",
+        "displayName",
+        "weaponId",
+        "kills",
+        "deaths",
+        "hp",
+        "posX",
+        "posY",
+        "posZ",
+        "yaw",
+        "pitch",
+        "moveState",
+        "joinedAt",
+        "updatedAt"
+      ]
+    },
+    "RtcSignal": {
+      "title": "RtcSignal",
+      "description": "WebRTC SDP offer/answer or ICE candidate exchanged between peers",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["offer", "answer", "ice"]
+        },
+        "payload": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "fromUid", "toUid", "kind", "payload", "createdAt"]
+    },
+    "VoxelDeltaState": {
+      "title": "VoxelDeltaState",
+      "description": "Compressed map of damaged or destroyed voxels for late-joiner synchronization",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roundNumber": { "type": "number" },
+        "deltas": {
+          "type": "object",
+          "description": "Packed key-to-hp map of modified voxels"
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "roundNumber", "deltas", "updatedAt"]
+    },
+    "MatchEvent": {
+      "title": "MatchEvent",
+      "description": "Kill feed or round-reset event record inside a room",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["kill", "join", "leave", "round_end"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "weaponId": {
+          "type": "string",
+          "enum": ["ak47", "m4a1", "mp5", "m870", "awp"]
+        },
+        "headshot": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "actorUid", "kind", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Multiplayer room metadata and match status"
+    },
+    "/rooms/{roomId}/players/{playerId}": {
+      "schema": { "$ref": "#/entities/RoomPlayer" },
+      "description": "Room participants, loadouts, scores, and NAT-fallback kinematics"
+    },
+    "/rooms/{roomId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/RtcSignal" },
+      "description": "Ephemeral WebRTC signaling messages scoped to sender and recipient"
+    },
+    "/rooms/{roomId}/voxelState/{docId}": {
+      "schema": { "$ref": "#/entities/VoxelDeltaState" },
+      "description": "Compact destructible voxel delta snapshot for late joiners"
+    },
+    "/rooms/{roomId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/MatchEvent" },
+      "description": "Kill feed and match lifecycle events"
+    }
+  }
+}

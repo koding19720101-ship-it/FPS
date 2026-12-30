@@ -1,0 +1,6 @@
+{
+  "name": "Voxel Breach",
+  "description": "파괴 가능한 도심 시가지 복셀 맵과 5종 실존 총기(체력 150 밸런스), Q 슬라이딩 및 스페이스 점프 캔슬을 지원하는 초저핑 Firebase + WebRTC 멀티플레이어 3D FPS 게임",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

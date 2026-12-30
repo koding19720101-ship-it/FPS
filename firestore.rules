@@ -1,0 +1,313 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isSharedServer(roomId) {
+      return roomId == 'MAIN01';
+    }
+
+    function isPublicRoom(roomId) {
+      return isSharedServer(roomId)
+        || (exists(/databases/$(database)/documents/rooms/$(roomId))
+            && get(/databases/$(database)/documents/rooms/$(roomId)).data.isPublic == true);
+    }
+
+    function isSignedInHost(roomId) {
+      return isVerified()
+        && exists(/databases/$(database)/documents/rooms/$(roomId))
+        && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid;
+    }
+
+    function isValidWeapon(w) {
+      return w is string && w in ['ak47', 'm4a1', 'mp5', 'm870', 'awp'];
+    }
+
+    function isValidMoveState(s) {
+      return s is string && s in ['idle', 'run', 'slide', 'air', 'dead'];
+    }
+
+    function isValidRoom(data) {
+      return data.keys().hasAll([
+          'roomCode', 'name', 'hostId', 'status', 'isPublic',
+          'maxPlayers', 'targetKills', 'playerCount', 'botCount',
+          'roundNumber', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode', 'name', 'hostId', 'status', 'isPublic',
+          'maxPlayers', 'targetKills', 'playerCount', 'botCount',
+          'roundNumber', 'createdAt', 'updatedAt'
+        ])
+        && data.roomCode is string && data.roomCode.size() == 6 && data.roomCode.matches('^[A-Z0-9]{6}$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 36
+        && isValidId(data.hostId)
+        && data.status is string && data.status in ['lobby', 'playing', 'ended']
+        && data.isPublic is bool
+        && data.maxPlayers is int && data.maxPlayers >= 2 && data.maxPlayers <= 8
+        && data.targetKills is int && data.targetKills >= 5 && data.targetKills <= 50
+        && data.playerCount is int && data.playerCount >= 0 && data.playerCount <= 8
+        && data.botCount is int && data.botCount >= 0 && data.botCount <= 6
+        && data.roundNumber is int && data.roundNumber >= 1 && data.roundNumber <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomPlayer(data) {
+      return data.keys().hasAll([
+          'uid', 'roomId', 'displayName', 'weaponId', 'kills', 'deaths',
+          'hp', 'posX', 'posY', 'posZ', 'yaw', 'pitch', 'moveState',
+          'joinedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'roomId', 'displayName', 'weaponId', 'kills', 'deaths',
+          'hp', 'posX', 'posY', 'posZ', 'yaw', 'pitch', 'moveState',
+          'joinedAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && isValidId(data.roomId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 24
+        && isValidWeapon(data.weaponId)
+        && data.kills is int && data.kills >= 0 && data.kills <= 500
+        && data.deaths is int && data.deaths >= 0 && data.deaths <= 500
+        && data.hp is number && data.hp >= 0 && data.hp <= 150
+        && data.posX is number && data.posX >= -100 && data.posX <= 100
+        && data.posY is number && data.posY >= -10 && data.posY <= 50
+        && data.posZ is number && data.posZ >= -100 && data.posZ <= 100
+        && data.yaw is number && data.yaw >= -100 && data.yaw <= 100
+        && data.pitch is number && data.pitch >= -4 && data.pitch <= 4
+        && isValidMoveState(data.moveState)
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSignal(data) {
+      return data.keys().hasAll(['roomId', 'fromUid', 'toUid', 'kind', 'payload', 'createdAt'])
+        && data.keys().hasOnly(['roomId', 'fromUid', 'toUid', 'kind', 'payload', 'createdAt'])
+        && isValidId(data.roomId)
+        && isValidId(data.fromUid)
+        && isValidId(data.toUid)
+        && data.kind is string && data.kind in ['offer', 'answer', 'ice']
+        && data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 8000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidVoxelDelta(data) {
+      return data.keys().hasAll(['roomId', 'roundNumber', 'deltas', 'updatedAt'])
+        && data.keys().hasOnly(['roomId', 'roundNumber', 'deltas', 'updatedAt'])
+        && isValidId(data.roomId)
+        && data.roundNumber is int && data.roundNumber >= 1 && data.roundNumber <= 1000
+        && data.deltas is map && data.deltas.size() <= 2500
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvent(data) {
+      return data.keys().hasAll(['roomId', 'actorUid', 'kind', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['roomId', 'actorUid', 'kind', 'summary', 'weaponId', 'headshot', 'createdAt'])
+        && isValidId(data.roomId)
+        && isValidId(data.actorUid)
+        && data.kind is string && data.kind in ['kill', 'join', 'leave', 'round_end']
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 120
+        && (!('weaponId' in data) || isValidWeapon(data.weaponId))
+        && (!('headshot' in data) || data.headshot is bool)
+        && data.createdAt is timestamp;
+    }
+
+    // Public zero-login shared arena (MAIN01) & public rooms: strictly schema-validated, zero PII
+    match /rooms/{roomId} {
+      allow get: if isValidId(roomId) && (isSharedServer(roomId) || resource.data.isPublic == true || isVerified());
+      allow list: if resource.data.isPublic == true;
+
+      allow create: if isValidId(roomId)
+        && isValidRoom(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isSharedServer(roomId) && incoming().roomCode == 'MAIN01' && incoming().isPublic == true)
+          || (incoming().isPublic == true && incoming().roomCode == roomId)
+          || (isVerified() && incoming().hostId == request.auth.uid)
+        );
+
+      allow update: if isValidId(roomId)
+        && isValidRoom(incoming())
+        && incoming().roomCode == existing().roomCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Signed-in host full room controls
+          (isVerified()
+            && existing().hostId == request.auth.uid
+            && incoming().hostId == existing().hostId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'isPublic', 'botCount', 'roundNumber', 'playerCount', 'targetKills', 'updatedAt']))
+          ||
+          // Public room (including MAIN01) guest-playable lifecycle, count, and host migration updates
+          (existing().isPublic == true
+            && incoming().isPublic == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'botCount', 'roundNumber', 'playerCount', 'targetKills', 'hostId', 'updatedAt']))
+          ||
+          // Verified participant count adjustment on private rooms
+          (isVerified()
+            && incoming().hostId == existing().hostId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['playerCount', 'updatedAt'])
+            && incoming().playerCount <= incoming().maxPlayers
+            && (incoming().playerCount == existing().playerCount + 1 || incoming().playerCount == existing().playerCount - 1))
+          ||
+          // Host migration if previous host left players subcollection
+          (isVerified()
+            && incoming().hostId == request.auth.uid
+            && existing().hostId != request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['hostId', 'updatedAt'])
+            && exists(/databases/$(database)/documents/rooms/$(roomId)/players/$(request.auth.uid))
+            && !exists(/databases/$(database)/documents/rooms/$(roomId)/players/$(existing().hostId)))
+        );
+
+      // Protect shared server MAIN01 from deletion
+      allow delete: if isValidId(roomId)
+        && !isSharedServer(roomId)
+        && isVerified()
+        && existing().hostId == request.auth.uid;
+
+      match /players/{playerId} {
+        allow get: if isValidId(roomId) && isValidId(playerId) && (isPublicRoom(roomId) || isVerified());
+        allow list: if resource.data.roomId == roomId
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (isPublicRoom(roomId) || isVerified());
+
+        allow create: if isValidId(roomId)
+          && isValidId(playerId)
+          && isValidRoomPlayer(incoming())
+          && incoming().uid == playerId
+          && incoming().roomId == roomId
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (
+            (isPublicRoom(roomId) && playerId.matches('^(g-[a-z0-9]{6,20}|[a-zA-Z0-9_\\-]{6,64})$'))
+            || (isVerified() && playerId == request.auth.uid)
+          );
+
+        allow update: if isValidId(roomId)
+          && isValidId(playerId)
+          && isValidRoomPlayer(incoming())
+          && incoming().uid == existing().uid
+          && incoming().roomId == existing().roomId
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && (
+            (isPublicRoom(roomId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'displayName', 'weaponId', 'kills', 'deaths', 'hp',
+                'posX', 'posY', 'posZ', 'yaw', 'pitch', 'moveState', 'updatedAt'
+              ]))
+            ||
+            (isVerified()
+              && playerId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'displayName', 'weaponId', 'kills', 'deaths', 'hp',
+                'posX', 'posY', 'posZ', 'yaw', 'pitch', 'moveState', 'updatedAt'
+              ]))
+            ||
+            (isSignedInHost(roomId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['kills', 'deaths', 'hp', 'updatedAt'])
+              && incoming().kills == 0
+              && incoming().deaths == 0
+              && incoming().hp == 150)
+          );
+
+        allow delete: if isValidId(roomId)
+          && isValidId(playerId)
+          && (
+            isPublicRoom(roomId)
+            || (isVerified() && (playerId == request.auth.uid || isSignedInHost(roomId)))
+          );
+      }
+
+      match /signals/{signalId} {
+        allow get: if isValidId(roomId)
+          && isValidId(signalId)
+          && (
+            isPublicRoom(roomId)
+            || (isVerified() && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid))
+          );
+
+        allow list: if resource.data.roomId == roomId
+          && (
+            isPublicRoom(roomId)
+            || (isVerified() && resource.data.toUid == request.auth.uid)
+          );
+
+        allow create: if isValidId(roomId)
+          && isValidId(signalId)
+          && isValidSignal(incoming())
+          && incoming().roomId == roomId
+          && incoming().fromUid != incoming().toUid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (isPublicRoom(roomId) || (isVerified() && incoming().fromUid == request.auth.uid));
+
+        allow delete: if isValidId(roomId)
+          && isValidId(signalId)
+          && (
+            isPublicRoom(roomId)
+            || (isVerified() && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid))
+          );
+      }
+
+      match /voxelState/{docId} {
+        allow get: if isValidId(roomId)
+          && docId == 'deltas'
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (isPublicRoom(roomId) || isVerified());
+
+        allow create, update: if isValidId(roomId)
+          && docId == 'deltas'
+          && isValidVoxelDelta(incoming())
+          && incoming().roomId == roomId
+          && incoming().updatedAt == request.time
+          && (isPublicRoom(roomId) || isSignedInHost(roomId));
+      }
+
+      match /events/{eventId} {
+        allow get: if isValidId(roomId)
+          && isValidId(eventId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (isPublicRoom(roomId) || isVerified());
+
+        allow list: if resource.data.roomId == roomId
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (isPublicRoom(roomId) || isVerified());
+
+        allow create: if isValidId(roomId)
+          && isValidId(eventId)
+          && isValidEvent(incoming())
+          && incoming().roomId == roomId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (isPublicRoom(roomId) || (isVerified() && incoming().actorUid == request.auth.uid));
+      }
+    }
+  }
+}
