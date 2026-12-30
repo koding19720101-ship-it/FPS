@@ -84,6 +84,9 @@ interface RemoteActor {
   hp: number;
   kills: number;
   deaths: number;
+  assists: number;
+  damageDealt: number;
+  damageTaken: number;
   isBot: boolean;
   accentHex: number;
   model: CharacterModel;
@@ -154,6 +157,10 @@ export class FpsGameEngine {
   private hp = MAX_HEALTH;
   private kills = 0;
   private deaths = 0;
+  private localDamageDealt = 0;
+  private localDamageTaken = 0;
+  private localAssists = 0;
+  private recentDamagers = new Map<string, Set<string>>();
   private isDead = false;
   private respawnTimer = 0;
   private killerName = '';
@@ -610,6 +617,17 @@ export class FpsGameEngine {
     this.hp = MAX_HEALTH;
     this.kills = 0;
     this.deaths = 0;
+    this.localDamageDealt = 0;
+    this.localDamageTaken = 0;
+    this.localAssists = 0;
+    this.recentDamagers.clear();
+    for (const a of this.actors.values()) {
+      a.kills = 0;
+      a.deaths = 0;
+      a.assists = 0;
+      a.damageDealt = 0;
+      a.damageTaken = 0;
+    }
     this.isDead = false;
     this.respawnTimer = 0;
     this.killerName = '';
@@ -724,6 +742,9 @@ export class FpsGameEngine {
       hp: MAX_HEALTH,
       kills: 0,
       deaths: 0,
+      assists: 0,
+      damageDealt: 0,
+      damageTaken: 0,
       isBot,
       accentHex: color,
       model,
@@ -798,7 +819,30 @@ export class FpsGameEngine {
     } else if (pkt.t === 'hit') {
       if (pkt.target === this.localUid && !this.isDead && this.phase === 'playing') {
         const attacker = this.actors.get(pkt.from);
-        this.applyLocalDamage(pkt.dmg, pkt.from, attacker?.displayName ?? 'Enemy', pkt.w, pkt.hs, attacker?.pos ?? null);
+        this.applyLocalDamage(pkt.dmg, pkt.from, attacker?.displayName ?? pkt.fromName ?? 'Enemy', pkt.w, pkt.hs, attacker?.pos ?? null);
+      } else if (this.network?.isHost && pkt.target.startsWith('bot-')) {
+        const bot = this.actors.get(pkt.target);
+        if (bot && (bot.moveState as string) !== 'dead') {
+          bot.hp = Math.max(0, bot.hp - pkt.dmg);
+          updateCharacterNameplate(bot.model, bot.displayName, bot.hp, bot.accentHex);
+          if (bot.hp <= 0 && (bot.moveState as string) !== 'dead') {
+            bot.moveState = 'dead';
+            bot.deaths++;
+            bot.botRespawnTimer = RESPAWN_SECONDS;
+            const killerActor = this.actors.get(pkt.from);
+            if (killerActor) killerActor.kills++;
+            this.network.sendReliable({
+              t: 'kill',
+              killer: pkt.from,
+              killerName: pkt.fromName ?? killerActor?.displayName ?? 'Operator',
+              victim: bot.uid,
+              victimName: bot.displayName,
+              w: pkt.w,
+              hs: pkt.hs,
+              ts: Date.now(),
+            });
+          }
+        }
       }
     } else if (pkt.t === 'kill') {
       this.addKillFeed(pkt.killerName, pkt.victimName, pkt.w, pkt.hs);
@@ -808,8 +852,22 @@ export class FpsGameEngine {
       if (victim) {
         victim.deaths++;
         victim.hp = 0;
+        victim.damageTaken = MAX_HEALTH;
         victim.moveState = 'dead';
         updateCharacterNameplate(victim.model, victim.displayName, 0, victim.accentHex);
+      }
+      const damagers = this.recentDamagers.get(pkt.victim);
+      if (damagers) {
+        damagers.delete(pkt.killer);
+        for (const uid of damagers) {
+          if (uid === this.localUid) {
+            this.localAssists++;
+          } else {
+            const a = this.actors.get(uid);
+            if (a) a.assists++;
+          }
+        }
+        damagers.clear();
       }
       if (this.network?.isHost && killer && killer.kills >= this.targetKills) {
         this.finishMatch(killer.displayName, killer.kills);
@@ -877,6 +935,11 @@ export class FpsGameEngine {
   ): void {
     if (this.isDead) return;
     this.hp = Math.max(0, this.hp - dmg);
+    this.localDamageTaken += dmg;
+    const attackerActor = this.actors.get(attackerUid);
+    if (attackerActor) {
+      attackerActor.damageDealt += dmg;
+    }
     this.damageFlash = 1.0;
     if (attackerPos) {
       const dx = attackerPos.x - this.pos.x;
@@ -950,6 +1013,9 @@ export class FpsGameEngine {
         weaponId: this.weaponId,
         kills: this.kills,
         deaths: this.deaths,
+        assists: this.localAssists,
+        damageDealt: this.localDamageDealt,
+        damageTaken: this.localDamageTaken,
         pingMs: this.isOfflineBots ? 0 : this.pingMs,
         isBot: false,
         isLocal: true,
@@ -962,12 +1028,15 @@ export class FpsGameEngine {
         weaponId: a.weaponId,
         kills: a.kills,
         deaths: a.deaths,
+        assists: a.assists,
+        damageDealt: a.damageDealt,
+        damageTaken: a.damageTaken,
         pingMs: a.pingMs,
         isBot: a.isBot,
         isLocal: false,
       });
     }
-    return rows.sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
+    return rows.sort((a, b) => b.kills - a.kills || b.damageDealt - a.damageDealt || a.deaths - b.deaths);
   }
 
   private bindEvents(): void {
@@ -1548,6 +1617,14 @@ export class FpsGameEngine {
           ? 1
           : Math.max(spec.minDamageRatio, 1 - (distance - spec.falloffStart) / (spec.range - spec.falloffStart));
         const dmg = Math.max(1, Math.round(rawDmg * falloff));
+        this.localDamageDealt += dmg;
+        actor.damageTaken += dmg;
+        let damagers = this.recentDamagers.get(actor.uid);
+        if (!damagers) {
+          damagers = new Set();
+          this.recentDamagers.set(actor.uid, damagers);
+        }
+        damagers.add(this.localUid);
 
         anyHit = true;
         if (headshot) anyHead = true;
@@ -1641,9 +1718,21 @@ export class FpsGameEngine {
   private handleLocalKillOfActor(actor: RemoteActor, weaponId: WeaponId, headshot: boolean): void {
     actor.moveState = 'dead';
     actor.deaths++;
+    actor.damageTaken = MAX_HEALTH;
     actor.botRespawnTimer = RESPAWN_SECONDS;
     this.kills++;
     this.addKillFeed(this.localName, actor.displayName, weaponId, headshot);
+
+    const damagers = this.recentDamagers.get(actor.uid);
+    if (damagers) {
+      damagers.delete(this.localUid);
+      for (const uid of damagers) {
+        if (uid === this.localUid) continue;
+        const a = this.actors.get(uid);
+        if (a) a.assists++;
+      }
+      damagers.clear();
+    }
 
     if (!this.isOfflineBots && this.network) {
       this.network.sendReliable({
@@ -1678,16 +1767,16 @@ export class FpsGameEngine {
       const bodyTop = actor.pos.y + (isSlide ? 0.85 : 1.48);
       const headCenterY = actor.pos.y + (isSlide ? 0.88 : 1.66);
 
-      // Head sphere hit test (generous crisp competitive feel)
+      // Head sphere hit test (generous competitive feel)
       _v2.set(actor.pos.x, headCenterY, actor.pos.z);
-      const hDist = this.raySphereDist(origin, dir, _v2, 0.25);
+      const hDist = this.raySphereDist(origin, dir, _v2, 0.42);
       if (hDist !== null && hDist < maxDist && (!best || hDist < best.distance)) {
         best = { actor, headshot: true, distance: hDist };
         continue;
       }
 
       // Body cylinder/box approximation
-      const bDist = this.rayCylinderDist(origin, dir, actor.pos.x, actor.pos.z, actor.pos.y, bodyTop, 0.36);
+      const bDist = this.rayCylinderDist(origin, dir, actor.pos.x, actor.pos.z, actor.pos.y, bodyTop, 0.65);
       if (bDist !== null && bDist < maxDist && (!best || bDist < best.distance)) {
         best = { actor, headshot: false, distance: bDist };
       }

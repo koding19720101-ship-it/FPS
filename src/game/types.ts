@@ -97,6 +97,9 @@ export interface ScoreboardRow {
   weaponId: WeaponId;
   kills: number;
   deaths: number;
+  assists: number;
+  damageDealt: number;
+  damageTaken: number;
   pingMs: number;
   isBot: boolean;
   isLocal: boolean;
@@ -158,7 +161,7 @@ export interface PosPacket {
 
 export type ReliablePacket =
   | { t: 'fire'; u: string; w: WeaponId; ox: number; oy: number; oz: number; dx: number; dy: number; dz: number; ts: number }
-  | { t: 'hit'; from: string; target: string; dmg: number; w: WeaponId; hs: boolean; ts: number }
+  | { t: 'hit'; from: string; fromName?: string; target: string; dmg: number; w: WeaponId; hs: boolean; ts: number }
   | { t: 'kill'; killer: string; killerName: string; victim: string; victimName: string; w: WeaponId; hs: boolean; ts: number }
   | { t: 'respawn'; u: string; x: number; y: number; z: number; ts: number }
   | { t: 'vdmg'; k: string; d: number; w: WeaponId; ts: number }

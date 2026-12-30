@@ -500,14 +500,16 @@ function ScoreboardTable({
   compact?: boolean;
 }) {
   return (
-    <div className={`w-full ${compact ? '' : 'max-w-lg'} border border-white/15 bg-[#0f1720]/92 p-4`}>
+    <div className={`w-full ${compact ? '' : 'max-w-xl'} border border-white/15 bg-[#0f1720]/92 p-4`}>
       <div className="mb-2 text-xs font-semibold text-slate-300">{title}</div>
       <div className="grid grid-cols-12 border-b border-white/10 pb-1.5 text-[11px] text-slate-400">
-        <span className="col-span-5">플레이어</span>
+        <span className="col-span-3">플레이어</span>
         <span className="col-span-2 text-center">무기</span>
-        <span className="col-span-2 text-right">킬</span>
+        <span className="col-span-1 text-right">킬</span>
         <span className="col-span-1 text-right">데스</span>
-        <span className="col-span-2 text-right">핑</span>
+        <span className="col-span-1 text-right">어시</span>
+        <span className="col-span-2 text-right">입힘</span>
+        <span className="col-span-2 text-right">받음</span>
       </div>
       <div className="divide-y divide-white/8 text-xs tabular-nums">
         {rows.map((r) => (
@@ -515,17 +517,17 @@ function ScoreboardTable({
             key={r.uid}
             className={`grid grid-cols-12 py-2 ${r.isLocal ? 'text-amber-300 font-semibold' : 'text-slate-100'}`}
           >
-            <span className="col-span-5 truncate pr-2">
+            <span className="col-span-3 truncate pr-2">
               {r.displayName} {r.isBot ? '(봇)' : ''}
             </span>
             <span className="col-span-2 text-center font-mono uppercase text-slate-300">
               {r.weaponId}
             </span>
-            <span className="col-span-2 text-right font-mono">{r.kills}</span>
+            <span className="col-span-1 text-right font-mono">{r.kills}</span>
             <span className="col-span-1 text-right font-mono text-slate-400">{r.deaths}</span>
-            <span className="col-span-2 text-right font-mono text-slate-300">
-              {r.isBot ? '-' : `${r.pingMs}ms`}
-            </span>
+            <span className="col-span-1 text-right font-mono text-slate-300">{r.assists}</span>
+            <span className="col-span-2 text-right font-mono text-emerald-400">{r.damageDealt}</span>
+            <span className="col-span-2 text-right font-mono text-red-400">{r.damageTaken}</span>
           </div>
         ))}
       </div>

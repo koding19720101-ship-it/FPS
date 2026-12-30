@@ -109,6 +109,13 @@ export class NetworkManager {
 
   constructor(callbacks: NetworkCallbacks) {
     this.callbacks = callbacks;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', () => {
+        if (this.roomId && this.uid) {
+          deleteDoc(doc(db, 'rooms', this.roomId, 'players', this.uid)).catch(() => {});
+        }
+      });
+    }
   }
 
   public setWelcomeProvider(
@@ -488,11 +495,9 @@ export class NetworkManager {
             const updatedMs = updatedAtObj && typeof updatedAtObj.toMillis === 'function' ? updatedAtObj.toMillis() : nowMs;
             this.playerUpdatedAtMs.set(uid, updatedMs);
 
-            // Clean up abandoned ghost entries in the shared server (> 120s inactive)
-            if (roomInfo.id === SHARED_SERVER_ROOM_ID && uid !== this.uid && nowMs - updatedMs > 120_000) {
-              if (this.isHost) {
-                deleteDoc(doc(db, 'rooms', roomInfo.id, 'players', uid)).catch(() => {});
-              }
+            // Clean up abandoned ghost entries (> 25s inactive) by any connected client
+            if (uid !== this.uid && nowMs - updatedMs > 25_000) {
+              deleteDoc(doc(db, 'rooms', roomInfo.id, 'players', uid)).catch(() => {});
               return;
             }
 
@@ -514,6 +519,14 @@ export class NetworkManager {
           });
           this.knownPlayers = list;
           this.callbacks.onPlayersUpdated(list);
+
+          // Keep room playerCount in sync
+          if (this.isHost && roomInfo.id) {
+            updateDoc(doc(db, 'rooms', roomInfo.id), {
+              playerCount: list.length,
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
 
           // If in fallback mode (or peer not connected via WebRTC), feed Firestore pos updates
           for (const p of list) {
