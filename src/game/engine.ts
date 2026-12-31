@@ -56,6 +56,8 @@ const _voxelHit: VoxelRaycastHit = {
   entry: undefined as unknown as VoxelEntry,
 };
 const _shotVoxelHits = new Map<number, { x: number; y: number; z: number; dmg: number }>();
+const _curOrigin = new THREE.Vector3();
+const _pelletBrokenKeys = new Set<number>();
 
 const PLAYER_RADIUS = 0.34;
 const STAND_HEIGHT = 1.78;
@@ -803,7 +805,8 @@ export class FpsGameEngine {
     actor.weaponId = pkt.w;
 
     const isRespawn = actor.moveState === 'dead' && pkt.s !== 'dead' && pkt.h >= MAX_HEALTH;
-    const recentlyHitLocally = Boolean(actor.lastLocalHitAt && now - actor.lastLocalHitAt < 750);
+    const hitAge = actor.lastLocalHitAt ? now - actor.lastLocalHitAt : Infinity;
+    const recentlyHitLocally = hitAge < (actor.hp <= 0 ? 1800 : 1200);
     if (isRespawn || !recentlyHitLocally || pkt.h < actor.hp || pkt.s === 'dead') {
       actor.hp = pkt.h;
     }
@@ -830,7 +833,7 @@ export class FpsGameEngine {
         soundEngine.playGunshot(pkt.w, Math.max(0.05, 0.25 * (1 - dist / 45)));
       }
     } else if (pkt.t === 'hit') {
-      if (pkt.target === this.localUid && !this.isDead && this.phase === 'playing') {
+      if (pkt.target === this.localUid && !this.isDead && (this.phase === 'playing' || this.phase === 'paused')) {
         const attacker = this.actors.get(pkt.from);
         this.applyLocalDamage(pkt.dmg, pkt.from, attacker?.displayName ?? pkt.fromName ?? 'Enemy', pkt.w, pkt.hs, attacker?.pos ?? null);
       } else if (this.network?.isHost && pkt.target.startsWith('bot-')) {
@@ -887,6 +890,9 @@ export class FpsGameEngine {
         victim.hp = 0;
         victim.moveState = 'dead';
         victim.lastLocalHitAt = undefined;
+        if (victim.isBot) {
+          victim.botRespawnTimer = RESPAWN_SECONDS;
+        }
         updateCharacterNameplate(victim.model, victim.displayName, 0, victim.accentHex);
       }
 
@@ -1007,6 +1013,20 @@ export class FpsGameEngine {
           victimName: this.localName,
           w: weaponId,
           hs: _headshot,
+          ts: killTs,
+        });
+        this.network.sendLocalPos({
+          t: 'pos',
+          u: this.localUid,
+          n: this.localName,
+          x: this.pos.x,
+          y: this.pos.y,
+          z: this.pos.z,
+          yaw: this.yaw,
+          p: this.pitch,
+          s: 'dead',
+          w: this.weaponId,
+          h: 0,
           ts: killTs,
         });
         void this.network.updateLocalScoreAndLoadout(this.kills, this.deaths, this.weaponId, 0);
@@ -1696,67 +1716,119 @@ export class FpsGameEngine {
         _rayDir.normalize();
       }
 
-      // Aim-first instant hitscan: check actors on the crosshair ray FIRST, then voxels only up to that distance
-      const actorHit = this.raycastActors(_rayOrigin, _rayDir, spec.range);
-      const voxelMaxDist = actorHit ? actorHit.distance : spec.range;
-      const voxelHit = this.world.raycastInto(_rayOrigin, _rayDir, voxelMaxDist, _voxelHit);
+      // Aim-first hitscan with one-shot wallbreak penetration (up to 4 blocks per pellet)
+      _curOrigin.copy(_rayOrigin);
+      _pelletBrokenKeys.clear();
+      let remainingVoxelDmg = spec.voxelDamage;
+      let actorDmgMult = 1.0;
+      let traveled = 0;
+      let penCount = 0;
+      const MAX_PEN = 4;
 
-      if (actorHit && (!voxelHit || actorHit.distance <= voxelHit.distance)) {
-        const { actor, headshot, distance } = actorHit;
-        const rawDmg = headshot ? spec.damageHead : spec.damageBody;
-        const falloff = distance <= spec.falloffStart
-          ? 1
-          : Math.max(spec.minDamageRatio, 1 - (distance - spec.falloffStart) / (spec.range - spec.falloffStart));
-        const dmg = Math.max(1, Math.round(rawDmg * falloff));
-        this.localDamageDealt += dmg;
-        actor.damageTaken += dmg;
-        let damagers = this.recentDamagers.get(actor.uid);
-        if (!damagers) {
-          damagers = new Set();
-          this.recentDamagers.set(actor.uid, damagers);
-        }
-        damagers.add(this.localUid);
+      for (let step = 0; step <= MAX_PEN; step++) {
+        const remDist = spec.range - traveled;
+        if (remDist <= 0.1) break;
 
-        anyHit = true;
-        if (headshot) anyHead = true;
+        const actorHit = this.raycastActors(_curOrigin, _rayDir, remDist);
+        const voxelMaxDist = actorHit ? actorHit.distance : remDist;
+        const voxelHit = this.world.raycastInto(_curOrigin, _rayDir, voxelMaxDist, _voxelHit, _pelletBrokenKeys);
 
-        if (actor.isBot) {
-          actor.hp = Math.max(0, actor.hp - dmg);
-          updateCharacterNameplate(actor.model, actor.displayName, actor.hp, actor.accentHex);
-          if (actor.hp <= 0 && actor.moveState !== 'dead') {
-            anyKill = true;
-            this.handleLocalKillOfActor(actor, spec.id, headshot);
+        if (actorHit && (!voxelHit || actorHit.distance <= voxelHit.distance)) {
+          const { actor, headshot, distance } = actorHit;
+          const totalDist = traveled + distance;
+          const rawDmg = headshot ? spec.damageHead : spec.damageBody;
+          const falloff = totalDist <= spec.falloffStart
+            ? 1
+            : Math.max(spec.minDamageRatio, 1 - (totalDist - spec.falloffStart) / (spec.range - spec.falloffStart));
+          const dmg = Math.max(1, Math.round(rawDmg * falloff * actorDmgMult));
+          this.localDamageDealt += dmg;
+          actor.damageTaken += dmg;
+          let damagers = this.recentDamagers.get(actor.uid);
+          if (!damagers) {
+            damagers = new Set();
+            this.recentDamagers.set(actor.uid, damagers);
           }
-        } else {
-          const prevHp = actor.hp;
-          actor.hp = Math.max(0, actor.hp - dmg);
-          actor.lastLocalHitAt = performance.now();
-          updateCharacterNameplate(actor.model, actor.displayName, actor.hp, actor.accentHex);
-          if (prevHp > 0 && actor.hp <= 0) anyKill = true;
-          const prevShot = shotActorHits.get(actor.uid);
-          if (prevShot) {
-            prevShot.dmg += dmg;
-            prevShot.hs = prevShot.hs || headshot;
+          damagers.add(this.localUid);
+
+          anyHit = true;
+          if (headshot) anyHead = true;
+
+          if (actor.isBot) {
+            actor.hp = Math.max(0, actor.hp - dmg);
+            updateCharacterNameplate(actor.model, actor.displayName, actor.hp, actor.accentHex);
+            if (actor.hp <= 0 && actor.moveState !== 'dead') {
+              anyKill = true;
+              this.handleLocalKillOfActor(actor, spec.id, headshot);
+            }
           } else {
-            shotActorHits.set(actor.uid, { actor, dmg, hs: headshot });
+            const prevHp = actor.hp;
+            actor.hp = Math.max(0, actor.hp - dmg);
+            actor.lastLocalHitAt = performance.now();
+            updateCharacterNameplate(actor.model, actor.displayName, actor.hp, actor.accentHex);
+            if (prevHp > 0 && actor.hp <= 0) anyKill = true;
+            const prevShot = shotActorHits.get(actor.uid);
+            if (prevShot) {
+              prevShot.dmg += dmg;
+              prevShot.hs = prevShot.hs || headshot;
+            } else {
+              shotActorHits.set(actor.uid, { actor, dmg, hs: headshot });
+            }
           }
-        }
 
-        _hitEnd.copy(_rayOrigin).addScaledVector(_rayDir, distance);
-        this.spawnTracer(_muzzleWorld, _hitEnd, headshot ? 0x22d3ee : 0xffe4a0);
-      } else if (voxelHit) {
-        const vKey = voxelHit.x + voxelHit.y * 48 + voxelHit.z * 48 * 16;
-        const prev = _shotVoxelHits.get(vKey);
-        if (prev) {
-          prev.dmg += spec.voxelDamage;
+          _hitEnd.copy(_curOrigin).addScaledVector(_rayDir, distance);
+          this.spawnTracer(_muzzleWorld, _hitEnd, headshot ? 0x22d3ee : 0xffe4a0);
+          break;
+        } else if (voxelHit) {
+          const vKey = voxelHit.x + voxelHit.y * 48 + voxelHit.z * 48 * 16;
+          const prev = _shotVoxelHits.get(vKey);
+          const alreadyDmg = prev ? prev.dmg : 0;
+          const effectiveHp = voxelHit.entry.hp - alreadyDmg;
+          const canBreakThrough =
+            Number.isFinite(voxelHit.entry.maxHp) &&
+            effectiveHp > 0 &&
+            remainingVoxelDmg >= effectiveHp &&
+            step < MAX_PEN;
+          const appliedDmg = canBreakThrough ? effectiveHp : remainingVoxelDmg;
+
+          if (appliedDmg > 0) {
+            if (prev) {
+              prev.dmg += appliedDmg;
+            } else {
+              _shotVoxelHits.set(vKey, { x: voxelHit.x, y: voxelHit.y, z: voxelHit.z, dmg: appliedDmg });
+            }
+          }
+
+          if (canBreakThrough) {
+            remainingVoxelDmg -= effectiveHp;
+            if (voxelHit.entry.type !== 'glass') {
+              actorDmgMult *= 0.85;
+            }
+            _pelletBrokenKeys.add(vKey);
+            traveled += voxelHit.distance;
+            _curOrigin.copy(voxelHit.point);
+            penCount++;
+            if (remainingVoxelDmg <= 0 && voxelHit.entry.type !== 'glass') {
+              // Exact wallbreak: still let the bullet punch straight through the broken face to hit an enemy behind it!
+              const nextActor = this.raycastActors(_curOrigin, _rayDir, Math.max(0.1, spec.range - traveled));
+              const nextVoxel = this.world.raycastInto(_curOrigin, _rayDir, nextActor ? nextActor.distance : Math.max(0.1, spec.range - traveled), _voxelHit, _pelletBrokenKeys);
+              if (nextActor && (!nextVoxel || nextActor.distance <= nextVoxel.distance)) {
+                continue;
+              }
+              this.spawnTracer(_muzzleWorld, nextVoxel ? nextVoxel.point : _hitEnd.copy(_curOrigin).addScaledVector(_rayDir, Math.min(72 - traveled, spec.range - traveled)), 0xffd580);
+              break;
+            }
+            continue;
+          }
+
+          // Bullet stopped on wall
+          this.spawnTracer(_muzzleWorld, voxelHit.point, 0xffd580);
+          break;
         } else {
-          _shotVoxelHits.set(vKey, { x: voxelHit.x, y: voxelHit.y, z: voxelHit.z, dmg: spec.voxelDamage });
+          const drawLen = Math.min(Math.max(8, 72 - traveled), remDist);
+          _hitEnd.copy(_curOrigin).addScaledVector(_rayDir, drawLen);
+          this.spawnTracer(_muzzleWorld, _hitEnd, penCount > 0 ? 0xffe4a0 : 0xffd580);
+          break;
         }
-        // Pure line draw only (no bullet/debris physics)
-        this.spawnTracer(_muzzleWorld, voxelHit.point, 0xffd580);
-      } else {
-        _hitEnd.copy(_rayOrigin).addScaledVector(_rayDir, Math.min(72, spec.range));
-        this.spawnTracer(_muzzleWorld, _hitEnd, 0xffd580);
       }
 
       if (!netFired && !this.isOfflineBots && this.network) {

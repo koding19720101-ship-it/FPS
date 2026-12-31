@@ -828,12 +828,16 @@ export class NetworkManager {
 
   private isPosChannelOpen(peerUid: string): boolean {
     const link = this.peers.get(peerUid);
-    return Boolean(link && link.posChannel && link.posChannel.readyState === 'open');
+    if (!link || !link.posChannel || link.posChannel.readyState !== 'open') return false;
+    const s = link.pc.connectionState;
+    return s !== 'failed' && s !== 'closed' && s !== 'disconnected';
   }
 
   private isEvtChannelOpen(peerUid: string): boolean {
     const link = this.peers.get(peerUid);
-    return Boolean(link && link.evtChannel && link.evtChannel.readyState === 'open');
+    if (!link || !link.evtChannel || link.evtChannel.readyState !== 'open') return false;
+    const s = link.pc.connectionState;
+    return s !== 'failed' && s !== 'closed' && s !== 'disconnected';
   }
 
   private async createPeerLink(peerUid: string, isOfferer: boolean): Promise<PeerLink> {

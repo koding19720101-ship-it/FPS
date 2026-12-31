@@ -663,12 +663,13 @@ export class VoxelWorld {
     }
   }
 
-  /** Fast 3D DDA voxel raycast (Amanatides & Woo) with flat array lookup & early bounds exit */
+  /** Fast 3D DDA voxel raycast (Amanatides & Woo) with flat array lookup, early bounds exit & optional skip set */
   public raycastInto(
     origin: THREE.Vector3,
     dir: THREE.Vector3,
     maxDist: number,
     out: VoxelRaycastHit,
+    skipKeys?: Set<number>,
   ): VoxelRaycastHit | null {
     const ox = origin.x + HALF_W;
     const oy = origin.y;
@@ -703,7 +704,7 @@ export class VoxelWorld {
       if (inside) {
         entered = true;
         const nk = x + y * WORLD_W + z * WORLD_W * WORLD_H;
-        if (grid[nk] === 1) {
+        if (grid[nk] === 1 && (!skipKeys || !skipKeys.has(nk))) {
           const entry = this.voxels.get(nk);
           if (entry && entry.hp > 0) {
             out.x = x;
