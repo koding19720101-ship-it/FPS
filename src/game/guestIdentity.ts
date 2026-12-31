@@ -20,10 +20,12 @@ export function generateGuestId(): string {
 
 export function loadOrCreateGuestIdentity(): { uid: string; displayName: string } {
   try {
-    let uid = localStorage.getItem(GUEST_ID_KEY) || '';
+    // Use sessionStorage for guest UID so opening 2 normal tabs in the same browser
+    // creates 2 distinct players instead of colliding on one shared UID.
+    let uid = sessionStorage.getItem(GUEST_ID_KEY) || '';
     if (!/^g-[a-z0-9]{6,20}$/.test(uid)) {
       uid = generateGuestId();
-      localStorage.setItem(GUEST_ID_KEY, uid);
+      sessionStorage.setItem(GUEST_ID_KEY, uid);
     }
     let displayName = (localStorage.getItem(NICKNAME_KEY) || '').trim();
     // Migrate previous Korean auto-generated names (e.g. 번개_123) to Player_XXXXXX

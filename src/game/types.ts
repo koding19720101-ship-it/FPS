@@ -171,4 +171,5 @@ export type ReliablePacket =
   | { t: 'roundEnd'; winnerName: string; winnerKills: number; roundNumber: number }
   | { t: 'ping'; id: number; ts: number }
   | { t: 'pong'; id: number; ts: number }
+  | { t: 'ack'; pid: string }
   | { t: 'welcome'; roundNumber: number; deltas: Record<string, number>; status: 'lobby' | 'playing' | 'ended'; timeRemaining: number };

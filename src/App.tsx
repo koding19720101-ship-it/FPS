@@ -136,6 +136,12 @@ function GameShell() {
       onTransportChanged: (mode, peerCount) => engine.setTransportStatus(mode, peerCount),
       onPingUpdated: (pingMs, peerPings) => engine.setPingStats(pingMs, peerPings),
       onVoxelDeltasLoaded: (deltas, roundNumber) => engine.applyVoxelDeltas(deltas, roundNumber),
+      onNetworkError: (msg) => {
+        setErrorText(msg);
+        window.setTimeout(() => {
+          setErrorText((prev) => (prev === msg ? '' : prev));
+        }, 7000);
+      },
     });
     net.setIdentity(guestIdentity.uid, guestIdentity.displayName);
     engine.setLocalIdentity(guestIdentity.uid, guestIdentity.displayName);
@@ -434,6 +440,12 @@ function GameShell() {
           onTouchSlide={() => engineRef.current?.triggerSlide()}
           onTouchJump={() => engineRef.current?.triggerJumpOrSlideCancel()}
         />
+      )}
+
+      {errorText && (phase === 'playing' || phase === 'paused' || phase === 'ended') && (
+        <div className="pointer-events-none fixed left-1/2 top-24 z-30 max-w-md -translate-x-1/2 border border-red-400/50 bg-[#2b1416]/92 px-4 py-2 text-center text-xs font-medium text-red-100">
+          {errorText}
+        </div>
       )}
     </div>
   );

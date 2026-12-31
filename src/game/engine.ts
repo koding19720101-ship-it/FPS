@@ -920,6 +920,7 @@ export class FpsGameEngine {
       if (a) {
         a.hp = MAX_HEALTH;
         a.moveState = 'idle';
+        a.lastLocalHitAt = undefined;
         a.pos.set(pkt.x, pkt.y, pkt.z);
         a.targetPos.set(pkt.x, pkt.y, pkt.z);
         updateCharacterNameplate(a.model, a.displayName, MAX_HEALTH, a.accentHex);
@@ -1973,8 +1974,11 @@ export class FpsGameEngine {
     const c = _v3.dot(_v3) - radius * radius;
     const disc = b * b - c;
     if (disc < 0) return null;
-    const t = -b - Math.sqrt(disc);
-    return t >= 0 ? t : null;
+    const sqrtDisc = Math.sqrt(disc);
+    const t1 = -b - sqrtDisc;
+    const t2 = -b + sqrtDisc;
+    if (t2 < 0) return null;
+    return t1 >= 0 ? t1 : 0;
   }
 
   private rayCylinderDist(
@@ -1989,15 +1993,29 @@ export class FpsGameEngine {
     const ox = origin.x - cx;
     const oz = origin.z - cz;
     const a = dir.x * dir.x + dir.z * dir.z;
-    if (a < 1e-6) return null;
+    if (a < 1e-6) {
+      if (ox * ox + oz * oz <= radius * radius && origin.y >= yMin && origin.y <= yMax) {
+        return 0;
+      }
+      return null;
+    }
     const b = 2 * (ox * dir.x + oz * dir.z);
     const c = ox * ox + oz * oz - radius * radius;
     const disc = b * b - 4 * a * c;
     if (disc < 0) return null;
-    const t = (-b - Math.sqrt(disc)) / (2 * a);
-    if (t < 0) return null;
+    const sqrtDisc = Math.sqrt(disc);
+    const t1 = (-b - sqrtDisc) / (2 * a);
+    const t2 = (-b + sqrtDisc) / (2 * a);
+    if (t2 < 0) return null;
+    const t = t1 >= 0 ? t1 : 0;
     const hitY = origin.y + dir.y * t;
-    if (hitY < yMin || hitY > yMax) return null;
+    if (hitY < yMin || hitY > yMax) {
+      if (t1 < 0 && t2 >= 0) {
+        const hitY2 = origin.y + dir.y * t2;
+        if (hitY2 >= yMin && hitY2 <= yMax) return 0;
+      }
+      return null;
+    }
     return t;
   }
 

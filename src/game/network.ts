@@ -42,10 +42,11 @@ const RTC_CONFIG: RTCConfiguration = {
 const HEARTBEAT_INTERVAL_MS = 10_000;
 const STALE_INITIAL_MS = 90_000;
 const STALE_LOCAL_MS = 60_000;
-const FALLBACK_POS_INTERVAL_MS = 200;
+const FALLBACK_POS_INTERVAL_MS = 250;
 const PEER_RETRY_COOLDOWN_MS = 5_000;
 const PING_INTERVAL_MS = 1_200;
 const WEBRTC_RX_STALE_MS = 3_500;
+const WEBRTC_ACK_TIMEOUT_MS = 240;
 
 const RELAYABLE_KINDS = new Set<ReliablePacket['t']>([
   'hit',
@@ -107,6 +108,7 @@ export interface NetworkCallbacks {
   onTransportChanged: (mode: TransportMode, peerCount: number) => void;
   onPingUpdated: (pingMs: number, peerPings: Record<string, number>) => void;
   onVoxelDeltasLoaded: (deltas: Record<string, number>, roundNumber: number) => void;
+  onNetworkError?: (message: string) => void;
 }
 
 interface PeerLink {
@@ -139,7 +141,10 @@ export class NetworkManager {
   private processedSignals = new Set<string>();
   private processedRelayIds = new Set<string>();
   private processedReliablePids = new Set<string>();
+  private pendingAckTimers = new Map<string, number>();
   private lastWebRtcRxAt = new Map<string, number>();
+  private lastFallbackPosSig = '';
+  private lastErrorToastAt = 0;
   private pingSeq = 0;
   private pingTimer: number | null = null;
   private heartbeatTimer: number | null = null;
@@ -576,7 +581,6 @@ export class NetworkManager {
           const nowMs = Date.now();
           const presentUids = new Set<string>();
 
-          const estimatedServerNow = nowMs + this.serverClockOffsetMs;
           // Calibrate local-vs-server clock offset from our own player doc when available
           snap.forEach((docSnap) => {
             const d = docSnap.data();
@@ -587,6 +591,7 @@ export class NetworkManager {
               }
             }
           });
+          const estimatedServerNow = nowMs + this.serverClockOffsetMs;
 
           snap.forEach((docSnap) => {
             const d = docSnap.data();
@@ -834,11 +839,17 @@ export class NetworkManager {
       const existing = this.peers.get(p.uid);
       if (existing) {
         const state = existing.pc.connectionState;
+        const iceState = existing.pc.iceConnectionState;
         const staleConnecting =
           !existing.connected &&
-          (state === 'new' || state === 'connecting') &&
+          (state === 'new' || state === 'connecting' || iceState === 'new' || iceState === 'checking') &&
           now - existing.createdAtMs > 12_000;
-        const failed = state === 'failed' || state === 'closed' || (state === 'disconnected' && !existing.connected);
+        const failed =
+          state === 'failed' ||
+          state === 'closed' ||
+          iceState === 'failed' ||
+          iceState === 'closed' ||
+          ((state === 'disconnected' || iceState === 'disconnected') && !existing.connected);
         if (!failed && !staleConnecting) continue;
 
         const retryAt = this.peerRetryAfter.get(p.uid) ?? 0;
@@ -857,11 +868,28 @@ export class NetworkManager {
     this.refreshTransportStatus();
   }
 
+  private reportFirestoreError(context: string, err: unknown): void {
+    const raw = err instanceof Error ? err.message : String(err);
+    console.warn(`[Network:${context}]`, raw);
+    const now = Date.now();
+    if (now - this.lastErrorToastAt < 8_000) return;
+
+    if (/quota exceeded|resource-exhausted/i.test(raw)) {
+      this.lastErrorToastAt = now;
+      this.callbacks.onNetworkError?.('서버 일일 무료 할당량(Firestore)을 초과했습니다. 자정(태평양 표준시) 이후 초기화됩니다.');
+    } else if (/permission-denied|insufficient permissions/i.test(raw)) {
+      this.lastErrorToastAt = now;
+      this.callbacks.onNetworkError?.('멀티플레이 권한 오류(permission-denied)가 발생했습니다. 방에 다시 입장해주세요.');
+    }
+  }
+
   private isChannelHealthy(peerUid: string, dc: RTCDataChannel | null): boolean {
     const link = this.peers.get(peerUid);
     if (!link || !dc || dc.readyState !== 'open') return false;
     const s = link.pc.connectionState;
+    const ice = link.pc.iceConnectionState;
     if (s === 'failed' || s === 'closed' || s === 'disconnected') return false;
+    if (ice === 'failed' || ice === 'closed' || ice === 'disconnected') return false;
     const now = Date.now();
     const lastRx = this.lastWebRtcRxAt.get(peerUid) ?? 0;
     if (now - link.createdAtMs > WEBRTC_RX_STALE_MS && now - lastRx > WEBRTC_RX_STALE_MS) {
@@ -917,6 +945,21 @@ export class NetworkManager {
       }
     };
 
+    pc.oniceconnectionstatechange = () => {
+      const ice = pc.iceConnectionState;
+      if (ice === 'connected' || ice === 'completed') {
+        if (this.isPosChannelOpen(peerUid) || this.isEvtChannelOpen(peerUid)) {
+          link.connected = true;
+          this.peerRetryAfter.delete(peerUid);
+          this.refreshTransportStatus();
+        }
+      } else if (ice === 'failed' || ice === 'closed' || ice === 'disconnected') {
+        link.connected = false;
+        this.peerRetryAfter.set(peerUid, Date.now() + PEER_RETRY_COOLDOWN_MS);
+        this.refreshTransportStatus();
+      }
+    };
+
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
         link.connected = true;
@@ -964,6 +1007,10 @@ export class NetworkManager {
         this.lastWebRtcRxAt.set(peerUid, Date.now());
         this.peerRetryAfter.delete(peerUid);
         this.refreshTransportStatus();
+        // Probe immediately so bidirectional health is verified in <50ms for both offerer & answerer
+        this.pingSeq++;
+        link.pendingPings.set(this.pingSeq, performance.now());
+        this.sendReliableToPeer(link, { t: 'ping', id: this.pingSeq, ts: Date.now() });
         if (this.isHost && this.getWelcomeData) {
           const info = this.getWelcomeData();
           this.sendReliableToPeer(link, {
@@ -997,6 +1044,21 @@ export class NetworkManager {
               this.emitPingStats();
             }
             return;
+          }
+          if (pkt.t === 'ack') {
+            const ackKey = `${pkt.pid}:${peerUid}`;
+            const timer = this.pendingAckTimers.get(ackKey);
+            if (timer !== undefined) {
+              clearTimeout(timer);
+              this.pendingAckTimers.delete(ackKey);
+            }
+            return;
+          }
+
+          // Acknowledge critical combat packets immediately so sender skips Firestore relay when healthy
+          const maybePid = (pkt as { pid?: string }).pid;
+          if (maybePid && DUAL_SEND_KINDS.has(pkt.t)) {
+            this.sendReliableToPeer(link, { t: 'ack', pid: maybePid });
           }
 
           this.dispatchIncomingReliable(pkt, peerUid);
@@ -1090,8 +1152,8 @@ export class NetworkManager {
         payload,
         createdAt: serverTimestamp(),
       });
-    } catch {
-      // Non-fatal; peer can continue on Firestore fallback
+    } catch (err) {
+      this.reportFirestoreError('sendSignal', err);
     }
   }
 
@@ -1198,35 +1260,66 @@ export class NetworkManager {
 
   private flushFallbackPos(pkt: PosPacket): void {
     if (!this.roomId || !this.uid) return;
+    const hp = Math.round(clamp(pkt.h, 0, MAX_HEALTH));
+    const posX = clamp(Number(pkt.x.toFixed(2)), -95, 95);
+    const posY = clamp(Number(pkt.y.toFixed(2)), -5, 45);
+    const posZ = clamp(Number(pkt.z.toFixed(2)), -95, 95);
+    const yaw = wrapYaw(Number(pkt.yaw.toFixed(3)));
+    const pitch = clamp(Number(pkt.p.toFixed(3)), -3.5, 3.5);
+    const sig = `${pkt.w}|${hp}|${posX}|${posY}|${posZ}|${yaw.toFixed(2)}|${pitch.toFixed(2)}|${pkt.s}`;
+    // Skip no-op Firestore writes when standing completely still to conserve free-tier write quota
+    if (sig === this.lastFallbackPosSig) return;
+    this.lastFallbackPosSig = sig;
+
     updateDoc(doc(db, 'rooms', this.roomId, 'players', this.uid), {
       weaponId: pkt.w,
-      hp: Math.round(clamp(pkt.h, 0, MAX_HEALTH)),
-      posX: clamp(Number(pkt.x.toFixed(2)), -95, 95),
-      posY: clamp(Number(pkt.y.toFixed(2)), -5, 45),
-      posZ: clamp(Number(pkt.z.toFixed(2)), -95, 95),
-      yaw: wrapYaw(Number(pkt.yaw.toFixed(3))),
-      pitch: clamp(Number(pkt.p.toFixed(3)), -3.5, 3.5),
+      hp,
+      posX,
+      posY,
+      posZ,
+      yaw,
+      pitch,
       moveState: pkt.s,
       updatedAt: serverTimestamp(),
-    }).catch(() => {});
+    }).catch((err) => {
+      this.lastFallbackPosSig = '';
+      this.reportFirestoreError('fallbackPos', err);
+    });
+  }
+
+  private writeRelayDoc(roomId: string, toUid: string, pkt: ReliablePacket): void {
+    const cleanPayload = sanitizePacketForFirestore(pkt);
+    addDoc(collection(db, 'rooms', roomId, 'relay'), {
+      roomId,
+      fromUid: this.uid,
+      toUid,
+      kind: pkt.t,
+      data: cleanPayload,
+      createdAt: serverTimestamp(),
+    }).catch((err) => {
+      this.reportFirestoreError(`relay:${pkt.t}`, err);
+    });
   }
 
   public sendReliable(pkt: ReliablePacket): void {
     if (!this.roomId || !this.uid) return;
 
-    const isDualSend = DUAL_SEND_KINDS.has(pkt.t);
+    const isCritical = DUAL_SEND_KINDS.has(pkt.t);
     const enriched: ReliablePacket =
-      isDualSend && !(pkt as { pid?: string }).pid
+      isCritical && !(pkt as { pid?: string }).pid
         ? ({ ...pkt, pid: makePacketId(this.uid) } as ReliablePacket)
         : pkt;
 
     // 1) Always try low-latency WebRTC DataChannel first
     this.broadcastReliableRaw(JSON.stringify(enriched));
 
-    // 2) Firestore relay: ALWAYS send critical hit/kill/respawn (deduplicated via pid),
-    // and send other reliable events to any peer whose WebRTC channel is not healthy.
+    // 2) Firestore relay guarantee:
+    // - If peer's WebRTC channel is unhealthy, relay immediately.
+    // - For critical hit/kill/respawn over an apparently open WebRTC channel, wait for WebRTC ACK
+    //   and automatically relay to Firestore if unacknowledged (fixes one-way P2P & saves write quota!).
     if (!RELAYABLE_KINDS.has(enriched.t)) return;
 
+    const roomId = this.roomId;
     const targets: string[] = [];
     if (enriched.t === 'hit') {
       const targetUid = enriched.target.startsWith('bot-') ? this.room?.hostId : enriched.target;
@@ -1236,27 +1329,27 @@ export class NetworkManager {
     } else {
       for (const p of this.knownPlayers) {
         if (p.uid === this.uid) continue;
-        if (isDualSend || !this.isEvtChannelOpen(p.uid)) {
-          targets.push(p.uid);
-        }
+        targets.push(p.uid);
       }
     }
 
     if (targets.length === 0) return;
 
-    const cleanPayload = sanitizePacketForFirestore(enriched);
-    const roomId = this.roomId;
+    const pid = (enriched as { pid?: string }).pid;
     for (const toUid of targets) {
-      addDoc(collection(db, 'rooms', roomId, 'relay'), {
-        roomId,
-        fromUid: this.uid,
-        toUid,
-        kind: enriched.t,
-        data: cleanPayload,
-        createdAt: serverTimestamp(),
-      }).catch(() => {
-        // Non-fatal fallback send error
-      });
+      if (!this.isEvtChannelOpen(toUid)) {
+        this.writeRelayDoc(roomId, toUid, enriched);
+      } else if (isCritical && pid) {
+        const ackKey = `${pid}:${toUid}`;
+        if (this.pendingAckTimers.has(ackKey)) continue;
+        const timer = window.setTimeout(() => {
+          this.pendingAckTimers.delete(ackKey);
+          if (this.roomId === roomId) {
+            this.writeRelayDoc(roomId, toUid, enriched);
+          }
+        }, WEBRTC_ACK_TIMEOUT_MS);
+        this.pendingAckTimers.set(ackKey, timer);
+      }
     }
   }
 
@@ -1415,6 +1508,13 @@ export class NetworkManager {
   }
 
   private closePeer(uid: string, link: PeerLink): void {
+    const suffix = `:${uid}`;
+    for (const [k, timer] of this.pendingAckTimers.entries()) {
+      if (k.endsWith(suffix)) {
+        clearTimeout(timer);
+        this.pendingAckTimers.delete(k);
+      }
+    }
     try { link.posChannel?.close(); } catch { /* noop */ }
     try { link.evtChannel?.close(); } catch { /* noop */ }
     try { link.pc.close(); } catch { /* noop */ }
@@ -1427,7 +1527,10 @@ export class NetworkManager {
     this.processedSignals.clear();
     this.processedRelayIds.clear();
     this.processedReliablePids.clear();
+    for (const t of this.pendingAckTimers.values()) clearTimeout(t);
+    this.pendingAckTimers.clear();
     this.lastWebRtcRxAt.clear();
+    this.lastFallbackPosSig = '';
     this.pendingIce.clear();
     this.peerRetryAfter.clear();
     this.peerSeenTracker.clear();
