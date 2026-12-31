@@ -35,8 +35,26 @@ const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
   ],
 };
+
+const HEARTBEAT_INTERVAL_MS = 10_000;
+const STALE_INITIAL_MS = 90_000;
+const STALE_LOCAL_MS = 60_000;
+const FALLBACK_POS_INTERVAL_MS = 200;
+const PEER_RETRY_COOLDOWN_MS = 5_000;
+const RELAY_MAX_AGE_MS = 15_000;
+
+const RELAYABLE_KINDS = new Set<ReliablePacket['t']>([
+  'hit',
+  'kill',
+  'respawn',
+  'vdmg',
+  'roundStart',
+  'roundEnd',
+  'score',
+]);
 
 function generateRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -56,6 +74,14 @@ function wrapYaw(yaw: number): number {
   if (y > Math.PI) y -= Math.PI * 2;
   if (y < -Math.PI) y += Math.PI * 2;
   return y;
+}
+
+function sanitizePacketForFirestore(pkt: ReliablePacket): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(pkt)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
 }
 
 export interface NetworkCallbacks {
@@ -78,6 +104,7 @@ interface PeerLink {
   remoteDescSet: boolean;
   pingMs: number;
   pendingPings: Map<number, number>;
+  createdAtMs: number;
 }
 
 export class NetworkManager {
@@ -92,19 +119,24 @@ export class NetworkManager {
   private callbacks: NetworkCallbacks;
   private unsubs: Unsubscribe[] = [];
   private peers = new Map<string, PeerLink>();
+  private pendingIce = new Map<string, RTCIceCandidateInit[]>();
+  private peerRetryAfter = new Map<string, number>();
   private processedSignals = new Set<string>();
+  private processedRelayIds = new Set<string>();
   private pingSeq = 0;
   private pingTimer: number | null = null;
   private heartbeatTimer: number | null = null;
-  private fallbackWriteTimer: number | null = null;
+  private reconnectTimer: number | null = null;
   private lastFallbackSent = 0;
   private voxelSyncTimer: number | null = null;
   private pendingDeltas: Record<string, number> = {};
-  private latestLocalPos: PosPacket | null = null;
   private knownPlayers: RoomPlayerInfo[] = [];
-  private playerUpdatedAtMs = new Map<string, number>();
+  private peerSeenTracker = new Map<string, { serverMs: number; localMs: number }>();
+  private lastSyncedPlayerCount = -1;
+  private lastPlayerCountSyncMs = 0;
   private webRtcFallbackTimeout: number | null = null;
   private activeRoundNumber = 1;
+  private attachedAtMs = 0;
   private getWelcomeData?: () => { deltas: Record<string, number>; status: 'lobby' | 'playing' | 'ended'; timeRemaining: number; roundNumber: number };
 
   constructor(callbacks: NetworkCallbacks) {
@@ -166,7 +198,6 @@ export class NetworkManager {
     if (!/^[A-Z0-9]{6}$/.test(upper)) return null;
     const path = 'rooms';
     try {
-      // Direct doc lookup using roomCode as doc ID for fast O(1) lookup (and works for private rooms too!)
       const docRef = doc(db, path, upper);
       const snap = await getDoc(docRef);
       if (!snap.exists()) return null;
@@ -224,7 +255,6 @@ export class NetworkManager {
           roundNumber: 1,
         };
       } catch {
-        // Race condition: another player created MAIN01 moments earlier
         roomInfo = await this.findRoomByCode(roomId);
       }
     }
@@ -376,8 +406,37 @@ export class NetworkManager {
     if (!roomInfo) {
       throw new Error('해당 방 코드를 찾을 수 없습니다.');
     }
+
+    // Verify real active player count instead of blindly trusting a stale cached counter
     if (roomInfo.playerCount >= roomInfo.maxPlayers) {
-      throw new Error('방 인원이 가득 찼습니다 (최대 8명).');
+      try {
+        const playersSnap = await getDocs(
+          query(collection(db, 'rooms', roomInfo.id, 'players'), where('roomId', '==', roomInfo.id), limit(16)),
+        );
+        const nowMs = Date.now();
+        let activeCount = 0;
+        playersSnap.forEach((docSnap) => {
+          const d = docSnap.data();
+          const pid = String(d.uid ?? docSnap.id);
+          if (pid === this.uid) {
+            activeCount++;
+            return;
+          }
+          const updatedAtObj = d.updatedAt as { toMillis?: () => number } | undefined;
+          const updatedMs = updatedAtObj && typeof updatedAtObj.toMillis === 'function' ? updatedAtObj.toMillis() : nowMs;
+          if (nowMs - updatedMs > STALE_INITIAL_MS) {
+            deleteDoc(doc(db, 'rooms', roomInfo.id, 'players', pid)).catch(() => {});
+          } else {
+            activeCount++;
+          }
+        });
+        roomInfo.playerCount = activeCount;
+        if (activeCount >= roomInfo.maxPlayers) {
+          throw new Error('방 인원이 가득 찼습니다 (최대 8명).');
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('가득 찼습니다')) throw err;
+      }
     }
 
     const playerRef = doc(db, 'rooms', roomInfo.id, 'players', this.uid);
@@ -417,11 +476,12 @@ export class NetworkManager {
 
     if (!wasInRoom) {
       try {
+        const nextCount = clamp(roomInfo.playerCount + 1, 1, roomInfo.maxPlayers);
         await updateDoc(doc(db, 'rooms', roomInfo.id), {
-          playerCount: Math.min(roomInfo.maxPlayers, roomInfo.playerCount + 1),
+          playerCount: nextCount,
           updatedAt: serverTimestamp(),
         });
-        roomInfo.playerCount = Math.min(roomInfo.maxPlayers, roomInfo.playerCount + 1);
+        roomInfo.playerCount = nextCount;
       } catch {
         // Non-fatal race when two users join simultaneously
       }
@@ -437,6 +497,8 @@ export class NetworkManager {
     this.room = roomInfo;
     this.isHost = asHost;
     this.activeRoundNumber = roomInfo.roundNumber;
+    this.lastSyncedPlayerCount = roomInfo.playerCount;
+    this.attachedAtMs = Date.now();
     this.transportMode = 'hybrid';
     this.callbacks.onRoomUpdated(roomInfo);
     this.callbacks.onTransportChanged(this.transportMode, 0);
@@ -453,6 +515,7 @@ export class NetworkManager {
             return;
           }
           const d = snap.data();
+          const prevHostId = this.room?.hostId;
           const updated: RoomInfo = {
             id: snap.id,
             roomCode: String(d.roomCode ?? ''),
@@ -469,7 +532,12 @@ export class NetworkManager {
           this.room = updated;
           this.isHost = updated.hostId === this.uid;
           this.activeRoundNumber = updated.roundNumber;
+          this.lastSyncedPlayerCount = updated.playerCount;
           this.callbacks.onRoomUpdated(updated);
+
+          if (prevHostId !== updated.hostId) {
+            void this.reconcilePeers(this.knownPlayers);
+          }
         },
         (error) => handleFirestoreError(error, OperationType.GET, `rooms/${roomInfo.id}`),
       ),
@@ -487,18 +555,36 @@ export class NetworkManager {
         (snap) => {
           const list: RoomPlayerInfo[] = [];
           const nowMs = Date.now();
-          this.playerUpdatedAtMs.clear();
+          const presentUids = new Set<string>();
+
           snap.forEach((docSnap) => {
             const d = docSnap.data();
             const uid = String(d.uid);
-            const updatedAtObj = d.updatedAt as { toMillis?: () => number } | undefined;
-            const updatedMs = updatedAtObj && typeof updatedAtObj.toMillis === 'function' ? updatedAtObj.toMillis() : nowMs;
-            this.playerUpdatedAtMs.set(uid, updatedMs);
+            presentUids.add(uid);
 
-            // Clean up abandoned ghost entries (> 25s inactive) by any connected client
-            if (uid !== this.uid && nowMs - updatedMs > 25_000) {
-              deleteDoc(doc(db, 'rooms', roomInfo.id, 'players', uid)).catch(() => {});
-              return;
+            const updatedAtObj = d.updatedAt as { toMillis?: () => number } | undefined;
+            const serverMs = updatedAtObj && typeof updatedAtObj.toMillis === 'function' ? updatedAtObj.toMillis() : nowMs;
+            const existingLink = this.peers.get(uid);
+            const peerConnected = Boolean(existingLink?.connected);
+
+            const prevSeen = this.peerSeenTracker.get(uid);
+            if (!prevSeen) {
+              // First time seeing this peer: only treat as abandoned ghost if server timestamp is >90s old AND not connected
+              if (uid !== this.uid && !peerConnected && nowMs - serverMs > STALE_INITIAL_MS) {
+                deleteDoc(doc(db, 'rooms', roomInfo.id, 'players', uid)).catch(() => {});
+                return;
+              }
+              this.peerSeenTracker.set(uid, { serverMs, localMs: nowMs });
+            } else {
+              if (serverMs !== prevSeen.serverMs) {
+                prevSeen.serverMs = serverMs;
+                prevSeen.localMs = nowMs;
+              } else if (uid !== this.uid && !peerConnected && nowMs - prevSeen.localMs > STALE_LOCAL_MS) {
+                // Zero Firestore updates observed for 60 full seconds on our local clock (clock-skew safe)
+                this.peerSeenTracker.delete(uid);
+                deleteDoc(doc(db, 'rooms', roomInfo.id, 'players', uid)).catch(() => {});
+                return;
+              }
             }
 
             list.push({
@@ -517,22 +603,35 @@ export class NetworkManager {
               moveState: (d.moveState ?? 'idle') as RoomPlayerInfo['moveState'],
             });
           });
+
+          for (const trackedUid of Array.from(this.peerSeenTracker.keys())) {
+            if (!presentUids.has(trackedUid)) {
+              this.peerSeenTracker.delete(trackedUid);
+            }
+          }
+
           this.knownPlayers = list;
           this.callbacks.onPlayersUpdated(list);
 
-          // Keep room playerCount in sync
-          if (this.isHost && roomInfo.id) {
-            updateDoc(doc(db, 'rooms', roomInfo.id), {
+          // Only update room playerCount when it actually changes (rate-limited to avoid Firestore write loops)
+          if (
+            this.isHost &&
+            this.roomId &&
+            list.length !== this.lastSyncedPlayerCount &&
+            nowMs - this.lastPlayerCountSyncMs > 3_000
+          ) {
+            this.lastSyncedPlayerCount = list.length;
+            this.lastPlayerCountSyncMs = nowMs;
+            updateDoc(doc(db, 'rooms', this.roomId), {
               playerCount: list.length,
               updatedAt: serverTimestamp(),
             }).catch(() => {});
           }
 
-          // If in fallback mode (or peer not connected via WebRTC), feed Firestore pos updates
+          // Feed Firestore fallback position updates for any peer without an open WebRTC pos channel
           for (const p of list) {
             if (p.uid === this.uid) continue;
-            const link = this.peers.get(p.uid);
-            if (!link || !link.connected) {
+            if (!this.isPosChannelOpen(p.uid)) {
               this.callbacks.onRemotePos({
                 t: 'pos',
                 u: p.uid,
@@ -545,12 +644,11 @@ export class NetworkManager {
                 s: p.moveState,
                 w: p.weaponId,
                 h: p.hp,
-                ts: Date.now(),
+                ts: nowMs,
               });
             }
           }
 
-          // Reconcile WebRTC peer connections (Star topology anchored on host)
           void this.reconcilePeers(list);
           void this.checkHostMigration(list);
         },
@@ -587,7 +685,48 @@ export class NetworkManager {
       ),
     );
 
-    // 4) Load existing voxel deltas once for late joiners
+    // 4) Subscribe to Firestore reliable-packet fallback relay addressed to this user
+    const relayQ = query(
+      collection(db, 'rooms', roomInfo.id, 'relay'),
+      where('roomId', '==', roomInfo.id),
+      where('toUid', '==', this.uid),
+      limit(30),
+    );
+    this.unsubs.push(
+      onSnapshot(
+        relayQ,
+        (snap) => {
+          const nowMs = Date.now();
+          snap.docChanges().forEach((change) => {
+            if (change.type !== 'added') return;
+            const pktId = change.doc.id;
+            if (this.processedRelayIds.has(pktId)) return;
+            this.processedRelayIds.add(pktId);
+            if (this.processedRelayIds.size > 300) {
+              const oldest = this.processedRelayIds.values().next().value;
+              if (oldest) this.processedRelayIds.delete(oldest);
+            }
+
+            const docData = change.doc.data();
+            const createdObj = docData.createdAt as { toMillis?: () => number } | undefined;
+            const createdMs = createdObj && typeof createdObj.toMillis === 'function' ? createdObj.toMillis() : nowMs;
+            const fromUid = String(docData.fromUid ?? '');
+            const payload = docData.data as ReliablePacket | undefined;
+
+            // Delete consumed relay doc immediately to keep Firestore clean & low-cost
+            deleteDoc(doc(db, 'rooms', roomInfo.id, 'relay', pktId)).catch(() => {});
+
+            if (!payload || !payload.t || fromUid === this.uid) return;
+            if (nowMs - createdMs > RELAY_MAX_AGE_MS && createdMs < this.attachedAtMs) return;
+
+            this.callbacks.onReliable(payload, fromUid);
+          });
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, `rooms/${roomInfo.id}/relay`),
+      ),
+    );
+
+    // 5) Load existing voxel deltas once for late joiners
     if (!asHost) {
       try {
         const deltaSnap = await getDoc(doc(db, 'rooms', roomInfo.id, 'voxelState', 'deltas'));
@@ -602,18 +741,23 @@ export class NetworkManager {
       }
     }
 
-    // 5) Periodic RTT ping probe over WebRTC DataChannel
+    // 6) Periodic RTT ping probe over WebRTC DataChannel
     this.pingTimer = window.setInterval(() => this.sendPingProbes(), 1500);
 
-    // 6) Lightweight presence heartbeat (every 15s) to prevent stale ghost slots
+    // 7) Lightweight presence heartbeat (every 10s) to keep active slots fresh
     this.heartbeatTimer = window.setInterval(() => {
       if (!this.roomId || !this.uid) return;
       updateDoc(doc(db, 'rooms', this.roomId, 'players', this.uid), {
         updatedAt: serverTimestamp(),
       }).catch(() => {});
-    }, 15_000);
+    }, HEARTBEAT_INTERVAL_MS);
 
-    // 7) Fallback check: if remote peers exist and WebRTC hasn't connected within 4.5s, enable throttled Firestore sync
+    // 8) Periodic WebRTC reconnect check for failed/disconnected peers
+    this.reconnectTimer = window.setInterval(() => {
+      void this.reconcilePeers(this.knownPlayers);
+    }, 4_000);
+
+    // 9) Fallback status check
     this.webRtcFallbackTimeout = window.setTimeout(() => {
       this.refreshTransportStatus();
     }, 4500);
@@ -638,25 +782,58 @@ export class NetworkManager {
 
   private async reconcilePeers(players: RoomPlayerInfo[]): Promise<void> {
     if (!this.roomId || !this.room) return;
+    const now = Date.now();
     const activeIds = new Set(players.map((p) => p.uid));
 
     // Close links for departed peers
     for (const [peerUid, link] of this.peers.entries()) {
       if (!activeIds.has(peerUid)) {
         this.closePeer(peerUid, link);
+        this.pendingIce.delete(peerUid);
+        this.peerRetryAfter.delete(peerUid);
       }
     }
 
-    // Star topology: host initiates offers to every non-host peer
-    if (this.isHost) {
-      for (const p of players) {
-        if (p.uid === this.uid) continue;
-        if (!this.peers.has(p.uid)) {
-          await this.createPeerLink(p.uid, true);
-        }
+    // Deterministic full-mesh P2P (max 8 players = max 7 peers):
+    // Lexicographically smaller UID initiates the offer, eliminating host single-point-of-failure!
+    for (const p of players) {
+      if (p.uid === this.uid) continue;
+      if (this.uid >= p.uid) continue;
+
+      const existing = this.peers.get(p.uid);
+      if (existing) {
+        const state = existing.pc.connectionState;
+        const staleConnecting =
+          !existing.connected &&
+          (state === 'new' || state === 'connecting') &&
+          now - existing.createdAtMs > 12_000;
+        const failed = state === 'failed' || state === 'closed' || (state === 'disconnected' && !existing.connected);
+        if (!failed && !staleConnecting) continue;
+
+        const retryAt = this.peerRetryAfter.get(p.uid) ?? 0;
+        if (now < retryAt) continue;
+
+        this.closePeer(p.uid, existing);
+        this.peerRetryAfter.set(p.uid, now + PEER_RETRY_COOLDOWN_MS);
+      } else {
+        const retryAt = this.peerRetryAfter.get(p.uid) ?? 0;
+        if (now < retryAt) continue;
       }
+
+      await this.createPeerLink(p.uid, true);
     }
+
     this.refreshTransportStatus();
+  }
+
+  private isPosChannelOpen(peerUid: string): boolean {
+    const link = this.peers.get(peerUid);
+    return Boolean(link && link.posChannel && link.posChannel.readyState === 'open');
+  }
+
+  private isEvtChannelOpen(peerUid: string): boolean {
+    const link = this.peers.get(peerUid);
+    return Boolean(link && link.evtChannel && link.evtChannel.readyState === 'open');
   }
 
   private async createPeerLink(peerUid: string, isOfferer: boolean): Promise<PeerLink> {
@@ -667,11 +844,13 @@ export class NetworkManager {
       posChannel: null,
       evtChannel: null,
       connected: false,
-      iceQueue: [],
+      iceQueue: this.pendingIce.get(peerUid) ?? [],
       remoteDescSet: false,
       pingMs: 0,
       pendingPings: new Map(),
+      createdAtMs: Date.now(),
     };
+    this.pendingIce.delete(peerUid);
     this.peers.set(peerUid, link);
 
     pc.onicecandidate = (ev) => {
@@ -683,6 +862,7 @@ export class NetworkManager {
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
         link.connected = true;
+        this.peerRetryAfter.delete(peerUid);
         this.refreshTransportStatus();
       } else if (
         pc.connectionState === 'disconnected' ||
@@ -690,6 +870,7 @@ export class NetworkManager {
         pc.connectionState === 'closed'
       ) {
         link.connected = false;
+        this.peerRetryAfter.set(peerUid, Date.now() + PEER_RETRY_COOLDOWN_MS);
         this.refreshTransportStatus();
       }
     };
@@ -698,21 +879,18 @@ export class NetworkManager {
       link.posChannel = dc;
       dc.onopen = () => {
         link.connected = true;
+        this.peerRetryAfter.delete(peerUid);
         this.refreshTransportStatus();
       };
       dc.onclose = () => {
-        link.connected = false;
+        link.connected = this.isEvtChannelOpen(peerUid);
         this.refreshTransportStatus();
       };
       dc.onmessage = (ev) => {
         try {
           const pkt = JSON.parse(String(ev.data)) as PosPacket;
-          if (pkt && pkt.t === 'pos') {
+          if (pkt && pkt.t === 'pos' && pkt.u !== this.uid) {
             this.callbacks.onRemotePos(pkt);
-            // Host relays position packets to all other peers in star topology
-            if (this.isHost && pkt.u !== this.uid) {
-              this.broadcastPosRaw(String(ev.data), peerUid);
-            }
           }
         } catch {
           // Ignore malformed packet
@@ -724,8 +902,8 @@ export class NetworkManager {
       link.evtChannel = dc;
       dc.onopen = () => {
         link.connected = true;
+        this.peerRetryAfter.delete(peerUid);
         this.refreshTransportStatus();
-        // Host sends welcome snapshot with current voxel deltas
         if (this.isHost && this.getWelcomeData) {
           const info = this.getWelcomeData();
           this.sendReliableToPeer(link, {
@@ -736,6 +914,10 @@ export class NetworkManager {
             timeRemaining: info.timeRemaining,
           });
         }
+      };
+      dc.onclose = () => {
+        link.connected = this.isPosChannelOpen(peerUid);
+        this.refreshTransportStatus();
       };
       dc.onmessage = (ev) => {
         try {
@@ -757,11 +939,6 @@ export class NetworkManager {
           }
 
           this.callbacks.onReliable(pkt, peerUid);
-
-          // Host relays reliable gameplay events to other peers
-          if (this.isHost && pkt.t !== 'welcome') {
-            this.broadcastReliableRaw(String(ev.data), peerUid);
-          }
         } catch {
           // Ignore malformed packet
         }
@@ -812,7 +989,7 @@ export class NetworkManager {
         await link.pc.setLocalDescription(answer);
         await this.sendSignal(fromUid, 'answer', JSON.stringify(answer));
       } else if (kind === 'answer') {
-        if (!link) return;
+        if (!link || link.pc.signalingState !== 'have-local-offer') return;
         await link.pc.setRemoteDescription(new RTCSessionDescription(parsed));
         link.remoteDescSet = true;
         for (const c of link.iceQueue) {
@@ -820,24 +997,29 @@ export class NetworkManager {
         }
         link.iceQueue = [];
       } else if (kind === 'ice') {
-        if (!link) return;
+        if (!link) {
+          const buf = this.pendingIce.get(fromUid) ?? [];
+          if (buf.length < 32) {
+            buf.push(parsed);
+            this.pendingIce.set(fromUid, buf);
+          }
+          return;
+        }
         if (link.remoteDescSet) {
           await link.pc.addIceCandidate(new RTCIceCandidate(parsed)).catch(() => {});
-        } else {
+        } else if (link.iceQueue.length < 32) {
           link.iceQueue.push(parsed);
         }
       }
     } catch {
       // Malformed/stale signal safely ignored
     } finally {
-      // Clean up consumed signaling document to stay tidy inside free tier
       deleteDoc(doc(db, 'rooms', this.roomId, 'signals', sigId)).catch(() => {});
     }
   }
 
   private async sendSignal(toUid: string, kind: 'offer' | 'answer' | 'ice', payload: string): Promise<void> {
     if (!this.roomId || !this.uid || payload.length > 7900) return;
-    const path = `rooms/${this.roomId}/signals`;
     try {
       await addDoc(collection(db, 'rooms', this.roomId, 'signals'), {
         roomId: this.roomId,
@@ -847,8 +1029,8 @@ export class NetworkManager {
         payload,
         createdAt: serverTimestamp(),
       });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
+    } catch {
+      // Non-fatal; peer can continue on Firestore fallback
     }
   }
 
@@ -874,7 +1056,6 @@ export class NetworkManager {
     for (const link of this.peers.values()) {
       if (link.evtChannel && link.evtChannel.readyState === 'open') {
         link.pendingPings.set(this.pingSeq, now);
-        // Keep map bounded
         if (link.pendingPings.size > 8) {
           const oldest = link.pendingPings.keys().next().value;
           if (oldest !== undefined) link.pendingPings.delete(oldest);
@@ -895,7 +1076,7 @@ export class NetworkManager {
         count++;
       }
     }
-    this.pingMs = count > 0 ? Math.round(sum / count) : this.transportMode === 'fallback' ? 120 : 0;
+    this.pingMs = count > 0 ? Math.round(sum / count) : this.transportMode === 'fallback' ? 110 : 0;
     this.callbacks.onPingUpdated(this.pingMs, peerPings);
   }
 
@@ -937,19 +1118,17 @@ export class NetworkManager {
 
   public sendLocalPos(pkt: PosPacket): void {
     if (!this.roomId) return;
-    this.latestLocalPos = pkt;
     const raw = JSON.stringify(pkt);
     this.broadcastPosRaw(raw);
 
-    // Fallback: only write throttled (~4Hz) to Firestore if at least one remote peer lacks WebRTC
+    // Fallback: write throttled (~5Hz) to Firestore whenever any remote peer lacks an open WebRTC pos channel
     const hasDisconnectedRemote = this.knownPlayers.some((p) => {
       if (p.uid === this.uid) return false;
-      const link = this.peers.get(p.uid);
-      return !link || !link.connected;
+      return !this.isPosChannelOpen(p.uid);
     });
-    if (hasDisconnectedRemote) {
+    if (hasDisconnectedRemote && !pkt.bot) {
       const now = performance.now();
-      if (now - this.lastFallbackSent > 350) {
+      if (now - this.lastFallbackSent > FALLBACK_POS_INTERVAL_MS) {
         this.lastFallbackSent = now;
         this.flushFallbackPos(pkt);
       }
@@ -972,8 +1151,43 @@ export class NetworkManager {
   }
 
   public sendReliable(pkt: ReliablePacket): void {
-    if (!this.roomId) return;
+    if (!this.roomId || !this.uid) return;
     this.broadcastReliableRaw(JSON.stringify(pkt));
+
+    // Zero-drop fallback: relay critical reliable packets via Firestore to any peer without an open DataChannel
+    if (!RELAYABLE_KINDS.has(pkt.t)) return;
+
+    const disconnectedTargets: string[] = [];
+    if (pkt.t === 'hit') {
+      const targetUid = pkt.target.startsWith('bot-') ? this.room?.hostId : pkt.target;
+      if (targetUid && targetUid !== this.uid && !this.isEvtChannelOpen(targetUid)) {
+        disconnectedTargets.push(targetUid);
+      }
+    } else {
+      for (const p of this.knownPlayers) {
+        if (p.uid === this.uid) continue;
+        if (!this.isEvtChannelOpen(p.uid)) {
+          disconnectedTargets.push(p.uid);
+        }
+      }
+    }
+
+    if (disconnectedTargets.length === 0) return;
+
+    const cleanPayload = sanitizePacketForFirestore(pkt);
+    const roomId = this.roomId;
+    for (const toUid of disconnectedTargets) {
+      addDoc(collection(db, 'rooms', roomId, 'relay'), {
+        roomId,
+        fromUid: this.uid,
+        toUid,
+        kind: pkt.t,
+        data: cleanPayload,
+        createdAt: serverTimestamp(),
+      }).catch(() => {
+        // Non-fatal fallback send error
+      });
+    }
   }
 
   public queueVoxelDeltaSave(key: string, hp: number): void {
@@ -1008,7 +1222,7 @@ export class NetworkManager {
     const keys = Object.keys(this.pendingDeltas);
     if (keys.length === 0) return;
     const snapshot = { ...this.pendingDeltas };
-    if (keys.length > 2200) return; // Guard rule size limit
+    if (keys.length > 2200) return;
 
     try {
       await setDoc(docRef, {
@@ -1086,7 +1300,6 @@ export class NetworkManager {
         roundNumber: nextRound,
         updatedAt: serverTimestamp(),
       });
-      // Reset player scores
       for (const p of this.knownPlayers) {
         updateDoc(doc(db, 'rooms', this.roomId, 'players', p.uid), {
           kills: 0,
@@ -1142,6 +1355,11 @@ export class NetworkManager {
     for (const unsub of this.unsubs) unsub();
     this.unsubs = [];
     this.processedSignals.clear();
+    this.processedRelayIds.clear();
+    this.pendingIce.clear();
+    this.peerRetryAfter.clear();
+    this.peerSeenTracker.clear();
+    this.knownPlayers = [];
     for (const [uid, link] of this.peers.entries()) {
       this.closePeer(uid, link);
     }
@@ -1153,9 +1371,9 @@ export class NetworkManager {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
-    if (this.fallbackWriteTimer !== null) {
-      clearInterval(this.fallbackWriteTimer);
-      this.fallbackWriteTimer = null;
+    if (this.reconnectTimer !== null) {
+      clearInterval(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
     if (this.voxelSyncTimer !== null) {
       clearTimeout(this.voxelSyncTimer);
@@ -1166,7 +1384,7 @@ export class NetworkManager {
       this.webRtcFallbackTimeout = null;
     }
     this.pendingDeltas = {};
-    this.latestLocalPos = null;
+    this.lastSyncedPlayerCount = -1;
   }
 
   public dispose(): void {

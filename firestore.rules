@@ -136,6 +136,17 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidRelayPacket(data) {
+      return data.keys().hasAll(['roomId', 'fromUid', 'toUid', 'kind', 'data', 'createdAt'])
+        && data.keys().hasOnly(['roomId', 'fromUid', 'toUid', 'kind', 'data', 'createdAt'])
+        && isValidId(data.roomId)
+        && isValidId(data.fromUid)
+        && isValidId(data.toUid)
+        && data.kind is string && data.kind in ['hit', 'kill', 'respawn', 'vdmg', 'roundStart', 'roundEnd', 'score']
+        && data.data is map && data.data.size() >= 1 && data.data.size() <= 12
+        && data.createdAt is timestamp;
+    }
+
     // Public zero-login shared arena (MAIN01) & public rooms: strictly schema-validated, zero PII
     match /rooms/{roomId} {
       allow get: if isValidId(roomId) && (isSharedServer(roomId) || resource.data.isPublic == true || isVerified());
@@ -307,6 +318,37 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && exists(/databases/$(database)/documents/rooms/$(roomId))
           && (isPublicRoom(roomId) || (isVerified() && incoming().actorUid == request.auth.uid));
+      }
+
+      match /relay/{packetId} {
+        allow get: if isValidId(roomId)
+          && isValidId(packetId)
+          && (
+            isPublicRoom(roomId)
+            || (isVerified() && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid))
+          );
+
+        allow list: if resource.data.roomId == roomId
+          && (
+            isPublicRoom(roomId)
+            || (isVerified() && resource.data.toUid == request.auth.uid)
+          );
+
+        allow create: if isValidId(roomId)
+          && isValidId(packetId)
+          && isValidRelayPacket(incoming())
+          && incoming().roomId == roomId
+          && incoming().fromUid != incoming().toUid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (isPublicRoom(roomId) || (isVerified() && incoming().fromUid == request.auth.uid));
+
+        allow delete: if isValidId(roomId)
+          && isValidId(packetId)
+          && (
+            isPublicRoom(roomId)
+            || (isVerified() && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid))
+          );
       }
     }
   }

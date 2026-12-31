@@ -229,6 +229,41 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["roomId", "actorUid", "kind", "summary", "createdAt"]
+    },
+    "RelayPacket": {
+      "title": "RelayPacket",
+      "description": "Ephemeral reliable gameplay packet relayed via Firestore when WebRTC DataChannel is not open",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["hit", "kill", "respawn", "vdmg", "roundStart", "roundEnd", "score"]
+        },
+        "data": {
+          "type": "object",
+          "description": "Native map payload of the gameplay packet"
+        },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "fromUid", "toUid", "kind", "data", "createdAt"]
     }
   },
   "firestore": {
@@ -251,6 +286,10 @@
     "/rooms/{roomId}/events/{eventId}": {
       "schema": { "$ref": "#/entities/MatchEvent" },
       "description": "Kill feed and match lifecycle events"
+    },
+    "/rooms/{roomId}/relay/{packetId}": {
+      "schema": { "$ref": "#/entities/RelayPacket" },
+      "description": "Ephemeral reliable gameplay packets relayed when WebRTC DataChannel is closed"
     }
   }
 }

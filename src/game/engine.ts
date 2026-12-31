@@ -98,6 +98,7 @@ interface RemoteActor {
   pitch: number;
   moveState: MoveState;
   lastUpdate: number;
+  lastLocalHitAt?: number;
   pingMs: number;
   // Bot-only fields
   botTarget?: THREE.Vector3;
@@ -161,6 +162,7 @@ export class FpsGameEngine {
   private localDamageTaken = 0;
   private localAssists = 0;
   private recentDamagers = new Map<string, Set<string>>();
+  private recentKillKeys = new Set<string>();
   private isDead = false;
   private respawnTimer = 0;
   private killerName = '';
@@ -216,6 +218,8 @@ export class FpsGameEngine {
   private mouseSensitivity = loadMouseSensitivity();
   private touchMoveX = 0;
   private touchMoveZ = 0;
+  private mouseAdsHeld = false;
+  private lastTouchPointerAt = 0;
 
   // Entities & single-draw-call line-only tracers (ZERO bullet/debris physics)
   private actors = new Map<string, RemoteActor>();
@@ -793,15 +797,24 @@ export class FpsGameEngine {
     // Avoid overwriting our own local hosted bots
     if (isBot && this.network?.isHost) return;
 
+    const now = performance.now();
     const actor = this.createActor(pkt.u, pkt.n, pkt.w, isBot);
     actor.displayName = pkt.n;
     actor.weaponId = pkt.w;
-    actor.hp = pkt.h;
-    actor.moveState = pkt.s;
+
+    const isRespawn = actor.moveState === 'dead' && pkt.s !== 'dead' && pkt.h >= MAX_HEALTH;
+    const recentlyHitLocally = Boolean(actor.lastLocalHitAt && now - actor.lastLocalHitAt < 750);
+    if (isRespawn || !recentlyHitLocally || pkt.h < actor.hp || pkt.s === 'dead') {
+      actor.hp = pkt.h;
+    }
+    if (isRespawn || !recentlyHitLocally || pkt.s === 'dead') {
+      actor.moveState = pkt.s;
+    }
+
     actor.targetPos.set(pkt.x, pkt.y, pkt.z);
     actor.targetYaw = pkt.yaw;
     actor.pitch = pkt.p;
-    actor.lastUpdate = performance.now();
+    actor.lastUpdate = now;
     updateCharacterNameplate(actor.model, actor.displayName, actor.hp, actor.accentHex);
   }
 
@@ -824,38 +837,59 @@ export class FpsGameEngine {
         const bot = this.actors.get(pkt.target);
         if (bot && (bot.moveState as string) !== 'dead') {
           bot.hp = Math.max(0, bot.hp - pkt.dmg);
+          bot.damageTaken += pkt.dmg;
           updateCharacterNameplate(bot.model, bot.displayName, bot.hp, bot.accentHex);
-          if (bot.hp <= 0 && (bot.moveState as string) !== 'dead') {
-            bot.moveState = 'dead';
-            bot.deaths++;
-            bot.botRespawnTimer = RESPAWN_SECONDS;
-            const killerActor = this.actors.get(pkt.from);
-            if (killerActor) killerActor.kills++;
-            this.network.sendReliable({
-              t: 'kill',
-              killer: pkt.from,
-              killerName: pkt.fromName ?? killerActor?.displayName ?? 'Operator',
-              victim: bot.uid,
-              victimName: bot.displayName,
-              w: pkt.w,
-              hs: pkt.hs,
-              ts: Date.now(),
-            });
+          if (bot.hp <= 0) {
+            const killTs = Date.now();
+            const killKey = `${pkt.from}|${bot.uid}|${Math.floor(killTs / 1500)}`;
+            if (!this.recentKillKeys.has(killKey)) {
+              this.rememberKillKey(killKey);
+              bot.moveState = 'dead';
+              bot.deaths++;
+              bot.botRespawnTimer = RESPAWN_SECONDS;
+              const killerName = pkt.fromName ?? this.actors.get(pkt.from)?.displayName ?? 'Operator';
+              this.addKillFeed(killerName, bot.displayName, pkt.w, pkt.hs);
+              const killerActor = this.actors.get(pkt.from);
+              if (killerActor) killerActor.kills++;
+              this.network.sendReliable({
+                t: 'kill',
+                killer: pkt.from,
+                killerName,
+                victim: bot.uid,
+                victimName: bot.displayName,
+                w: pkt.w,
+                hs: pkt.hs,
+                ts: killTs,
+              });
+            }
           }
         }
       }
     } else if (pkt.t === 'kill') {
+      const killKey = `${pkt.killer}|${pkt.victim}|${Math.floor(pkt.ts / 1500)}`;
+      if (this.recentKillKeys.has(killKey)) return;
+      this.rememberKillKey(killKey);
+
       this.addKillFeed(pkt.killerName, pkt.victimName, pkt.w, pkt.hs);
-      const killer = this.actors.get(pkt.killer);
-      if (killer) killer.kills++;
+      if (pkt.killer === this.localUid) {
+        this.kills++;
+        if (!this.isOfflineBots && this.network) {
+          void this.network.updateLocalScoreAndLoadout(this.kills, this.deaths, this.weaponId, this.hp);
+        }
+      } else {
+        const killer = this.actors.get(pkt.killer);
+        if (killer) killer.kills++;
+      }
+
       const victim = this.actors.get(pkt.victim);
       if (victim) {
-        victim.deaths++;
+        if (victim.moveState !== 'dead') victim.deaths++;
         victim.hp = 0;
-        victim.damageTaken = MAX_HEALTH;
         victim.moveState = 'dead';
+        victim.lastLocalHitAt = undefined;
         updateCharacterNameplate(victim.model, victim.displayName, 0, victim.accentHex);
       }
+
       const damagers = this.recentDamagers.get(pkt.victim);
       if (damagers) {
         damagers.delete(pkt.killer);
@@ -869,8 +903,11 @@ export class FpsGameEngine {
         }
         damagers.clear();
       }
-      if (this.network?.isHost && killer && killer.kills >= this.targetKills) {
-        this.finishMatch(killer.displayName, killer.kills);
+
+      const killerKills =
+        pkt.killer === this.localUid ? this.kills : (this.actors.get(pkt.killer)?.kills ?? 0);
+      if ((this.isOfflineBots || this.network?.isHost) && killerKills >= this.targetKills) {
+        this.finishMatch(pkt.killerName, killerKills);
       }
     } else if (pkt.t === 'respawn') {
       const a = this.actors.get(pkt.u);
@@ -957,6 +994,8 @@ export class FpsGameEngine {
       this.killerWeapon = weaponId;
       this.isAds = false;
       this.isSliding = false;
+      const killTs = Date.now();
+      this.rememberKillKey(`${attackerUid}|${this.localUid}|${Math.floor(killTs / 1500)}`);
       this.addKillFeed(attackerName, this.localName, weaponId, _headshot);
 
       if (!this.isOfflineBots && this.network) {
@@ -968,12 +1007,20 @@ export class FpsGameEngine {
           victimName: this.localName,
           w: weaponId,
           hs: _headshot,
-          ts: Date.now(),
+          ts: killTs,
         });
         void this.network.updateLocalScoreAndLoadout(this.kills, this.deaths, this.weaponId, 0);
         void this.network.recordKillEvent(attackerName, this.localName, weaponId, _headshot);
       }
       this.emitHud();
+    }
+  }
+
+  private rememberKillKey(key: string): void {
+    this.recentKillKeys.add(key);
+    if (this.recentKillKeys.size > 120) {
+      const oldest = this.recentKillKeys.values().next().value;
+      if (oldest) this.recentKillKeys.delete(oldest);
     }
   }
 
@@ -1046,6 +1093,8 @@ export class FpsGameEngine {
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('mousedown', this.onMouseDown);
+    window.addEventListener('mouseup', this.onMouseUp);
     window.addEventListener('pointercancel', this.onWindowBlur);
     window.addEventListener('dragstart', this.onDragStart);
     window.addEventListener('wheel', this.onWheel, { passive: true });
@@ -1080,6 +1129,7 @@ export class FpsGameEngine {
   private onWindowBlur = (): void => {
     this.firing = false;
     this.isAds = false;
+    this.mouseAdsHeld = false;
     this.keys = {};
     this.lastFallbackX = null;
     this.lastFallbackY = null;
@@ -1188,10 +1238,16 @@ export class FpsGameEngine {
     const adsMult = this.isAds ? (spec.hasScope ? 0.34 : 0.62) : 1.0;
     const locked = this.isPointerLocked || document.pointerLockElement === this.renderer.domElement;
 
-    // Keep mouse hold-to-fire state in sync (while respecting keyboard F fire)
+    // Keep mouse hold-to-fire and hold-to-ADS state in sync (without breaking keyboard F or touch toggle ADS)
     if (e.pointerType === 'mouse') {
       this.firing = Boolean((e.buttons & 1) || this.keys['KeyF']);
-      this.isAds = Boolean(e.buttons & 2);
+      if (e.buttons & 2) {
+        this.mouseAdsHeld = true;
+        this.isAds = true;
+      } else if (this.mouseAdsHeld) {
+        this.mouseAdsHeld = false;
+        this.isAds = false;
+      }
     }
 
     // Coalesced events preserve smooth high-polling-rate mouse micro-movements
@@ -1239,8 +1295,39 @@ export class FpsGameEngine {
   };
 
   private onPointerDown = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') {
+      this.lastTouchPointerAt = performance.now();
+      return;
+    }
+    if (e.pointerType === 'pen') {
+      this.handleDesktopButtonDown(e, e.button);
+    }
+  };
+
+  private onPointerUp = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') {
+      this.lastTouchPointerAt = performance.now();
+      return;
+    }
+    if (e.pointerType === 'pen') {
+      this.handleDesktopButtonUp(e.button);
+    }
+  };
+
+  // Use mousedown/mouseup for desktop mice because pointerdown does NOT fire for
+  // chorded button presses (e.g. pressing left-click to fire while holding right-click to ADS).
+  private onMouseDown = (e: MouseEvent): void => {
+    if (performance.now() - this.lastTouchPointerAt < 500) return;
+    this.handleDesktopButtonDown(e, e.button);
+  };
+
+  private onMouseUp = (e: MouseEvent): void => {
+    if (performance.now() - this.lastTouchPointerAt < 500) return;
+    this.handleDesktopButtonUp(e.button);
+  };
+
+  private handleDesktopButtonDown(e: MouseEvent, button: number): void {
     if (this.phase !== 'playing') return;
-    if (e.pointerType === 'touch') return;
     const target = e.target as HTMLElement | null;
     if (target && target.closest('button, input, select, textarea, a, [data-touch-control="true"]')) return;
 
@@ -1272,21 +1359,24 @@ export class FpsGameEngine {
       this.cursorNormX = THREE.MathUtils.clamp(e.clientX / w, 0, 1);
     }
 
-    if (e.button === 0) {
+    if (button === 0) {
       this.firing = true;
       if (!this.isDead) {
         this.tryFire();
       }
-    } else if (e.button === 2 && !this.isDead) {
+    } else if (button === 2 && !this.isDead) {
+      this.mouseAdsHeld = true;
       this.isAds = true;
     }
-  };
+  }
 
-  private onPointerUp = (e: PointerEvent): void => {
-    if (e.pointerType === 'touch') return;
-    if (e.button === 0) this.firing = Boolean(this.keys['KeyF']);
-    else if (e.button === 2) this.isAds = false;
-  };
+  private handleDesktopButtonUp(button: number): void {
+    if (button === 0) this.firing = Boolean(this.keys['KeyF']);
+    else if (button === 2) {
+      this.mouseAdsHeld = false;
+      this.isAds = false;
+    }
+  }
 
   private onWheel = (e: WheelEvent): void => {
     if (this.phase !== 'playing' || this.isDead) return;
@@ -1594,6 +1684,7 @@ export class FpsGameEngine {
     }
 
     _shotVoxelHits.clear();
+    const shotActorHits = new Map<string, { actor: RemoteActor; dmg: number; hs: boolean }>();
     const pellets = spec.pellets;
 
     for (let i = 0; i < pellets; i++) {
@@ -1636,19 +1727,19 @@ export class FpsGameEngine {
             anyKill = true;
             this.handleLocalKillOfActor(actor, spec.id, headshot);
           }
-        } else if (this.network) {
+        } else {
           const prevHp = actor.hp;
           actor.hp = Math.max(0, actor.hp - dmg);
+          actor.lastLocalHitAt = performance.now();
+          updateCharacterNameplate(actor.model, actor.displayName, actor.hp, actor.accentHex);
           if (prevHp > 0 && actor.hp <= 0) anyKill = true;
-          this.network.sendReliable({
-            t: 'hit',
-            from: this.localUid,
-            target: actor.uid,
-            dmg,
-            w: spec.id,
-            hs: headshot,
-            ts: Date.now(),
-          });
+          const prevShot = shotActorHits.get(actor.uid);
+          if (prevShot) {
+            prevShot.dmg += dmg;
+            prevShot.hs = prevShot.hs || headshot;
+          } else {
+            shotActorHits.set(actor.uid, { actor, dmg, hs: headshot });
+          }
         }
 
         _hitEnd.copy(_rayOrigin).addScaledVector(_rayDir, distance);
@@ -1681,6 +1772,23 @@ export class FpsGameEngine {
           dy: _rayDir.y,
           dz: _rayDir.z,
           ts: Date.now(),
+        });
+      }
+    }
+
+    // Send 1 aggregated hit packet per struck remote player per shot (huge win for M870 shotgun!)
+    if (!this.isOfflineBots && this.network && shotActorHits.size > 0) {
+      const hitTs = Date.now();
+      for (const hit of shotActorHits.values()) {
+        this.network.sendReliable({
+          t: 'hit',
+          from: this.localUid,
+          fromName: this.localName,
+          target: hit.actor.uid,
+          dmg: hit.dmg,
+          w: spec.id,
+          hs: hit.hs,
+          ts: hitTs,
         });
       }
     }
@@ -1721,6 +1829,8 @@ export class FpsGameEngine {
     actor.damageTaken = MAX_HEALTH;
     actor.botRespawnTimer = RESPAWN_SECONDS;
     this.kills++;
+    const killTs = Date.now();
+    this.rememberKillKey(`${this.localUid}|${actor.uid}|${Math.floor(killTs / 1500)}`);
     this.addKillFeed(this.localName, actor.displayName, weaponId, headshot);
 
     const damagers = this.recentDamagers.get(actor.uid);
@@ -1743,7 +1853,7 @@ export class FpsGameEngine {
         victimName: actor.displayName,
         w: weaponId,
         hs: headshot,
-        ts: Date.now(),
+        ts: killTs,
       });
       void this.network.updateLocalScoreAndLoadout(this.kills, this.deaths, this.weaponId, this.hp);
       void this.network.recordKillEvent(this.localName, actor.displayName, weaponId, headshot);
@@ -2257,6 +2367,8 @@ export class FpsGameEngine {
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('mousedown', this.onMouseDown);
+    window.removeEventListener('mouseup', this.onMouseUp);
     window.removeEventListener('pointercancel', this.onWindowBlur);
     window.removeEventListener('dragstart', this.onDragStart);
     window.removeEventListener('wheel', this.onWheel);
