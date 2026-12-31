@@ -44,7 +44,8 @@ const STALE_INITIAL_MS = 90_000;
 const STALE_LOCAL_MS = 60_000;
 const FALLBACK_POS_INTERVAL_MS = 200;
 const PEER_RETRY_COOLDOWN_MS = 5_000;
-const RELAY_MAX_AGE_MS = 15_000;
+const PING_INTERVAL_MS = 1_200;
+const WEBRTC_RX_STALE_MS = 3_500;
 
 const RELAYABLE_KINDS = new Set<ReliablePacket['t']>([
   'hit',
@@ -55,6 +56,20 @@ const RELAYABLE_KINDS = new Set<ReliablePacket['t']>([
   'roundEnd',
   'score',
 ]);
+
+// Always deliver critical combat packets over BOTH WebRTC and Firestore relay (deduplicated via pid)
+// so a one-way or half-open P2P link can never silently drop a hit, kill, or respawn.
+const DUAL_SEND_KINDS = new Set<ReliablePacket['t']>([
+  'hit',
+  'kill',
+  'respawn',
+]);
+
+let localPktSeq = 0;
+function makePacketId(uid: string): string {
+  localPktSeq = (localPktSeq + 1) % 1_000_000;
+  return `${uid.slice(-6)}_${Date.now().toString(36)}_${localPktSeq.toString(36)}`;
+}
 
 function generateRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -123,6 +138,8 @@ export class NetworkManager {
   private peerRetryAfter = new Map<string, number>();
   private processedSignals = new Set<string>();
   private processedRelayIds = new Set<string>();
+  private processedReliablePids = new Set<string>();
+  private lastWebRtcRxAt = new Map<string, number>();
   private pingSeq = 0;
   private pingTimer: number | null = null;
   private heartbeatTimer: number | null = null;
@@ -136,7 +153,8 @@ export class NetworkManager {
   private lastPlayerCountSyncMs = 0;
   private webRtcFallbackTimeout: number | null = null;
   private activeRoundNumber = 1;
-  private attachedAtMs = 0;
+  private relayInitialSnapshotDone = false;
+  private serverClockOffsetMs = 0;
   private getWelcomeData?: () => { deltas: Record<string, number>; status: 'lobby' | 'playing' | 'ended'; timeRemaining: number; roundNumber: number };
 
   constructor(callbacks: NetworkCallbacks) {
@@ -498,7 +516,8 @@ export class NetworkManager {
     this.isHost = asHost;
     this.activeRoundNumber = roomInfo.roundNumber;
     this.lastSyncedPlayerCount = roomInfo.playerCount;
-    this.attachedAtMs = Date.now();
+    this.relayInitialSnapshotDone = false;
+    this.serverClockOffsetMs = 0;
     this.transportMode = 'hybrid';
     this.callbacks.onRoomUpdated(roomInfo);
     this.callbacks.onTransportChanged(this.transportMode, 0);
@@ -557,20 +576,32 @@ export class NetworkManager {
           const nowMs = Date.now();
           const presentUids = new Set<string>();
 
+          const estimatedServerNow = nowMs + this.serverClockOffsetMs;
+          // Calibrate local-vs-server clock offset from our own player doc when available
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            if (String(d.uid) === this.uid) {
+              const obj = d.updatedAt as { toMillis?: () => number } | undefined;
+              if (obj && typeof obj.toMillis === 'function') {
+                this.serverClockOffsetMs = obj.toMillis() - nowMs;
+              }
+            }
+          });
+
           snap.forEach((docSnap) => {
             const d = docSnap.data();
             const uid = String(d.uid);
             presentUids.add(uid);
 
             const updatedAtObj = d.updatedAt as { toMillis?: () => number } | undefined;
-            const serverMs = updatedAtObj && typeof updatedAtObj.toMillis === 'function' ? updatedAtObj.toMillis() : nowMs;
+            const serverMs = updatedAtObj && typeof updatedAtObj.toMillis === 'function' ? updatedAtObj.toMillis() : estimatedServerNow;
             const existingLink = this.peers.get(uid);
             const peerConnected = Boolean(existingLink?.connected);
 
             const prevSeen = this.peerSeenTracker.get(uid);
             if (!prevSeen) {
-              // First time seeing this peer: only treat as abandoned ghost if server timestamp is >90s old AND not connected
-              if (uid !== this.uid && !peerConnected && nowMs - serverMs > STALE_INITIAL_MS) {
+              // First time seeing this peer: compare against server-calibrated clock to prevent skew kicks
+              if (uid !== this.uid && !peerConnected && estimatedServerNow - serverMs > STALE_INITIAL_MS) {
                 deleteDoc(doc(db, 'rooms', roomInfo.id, 'players', uid)).catch(() => {});
                 return;
               }
@@ -690,13 +721,14 @@ export class NetworkManager {
       collection(db, 'rooms', roomInfo.id, 'relay'),
       where('roomId', '==', roomInfo.id),
       where('toUid', '==', this.uid),
-      limit(30),
+      limit(40),
     );
     this.unsubs.push(
       onSnapshot(
         relayQ,
         (snap) => {
-          const nowMs = Date.now();
+          const isInitial = !this.relayInitialSnapshotDone;
+          this.relayInitialSnapshotDone = true;
           snap.docChanges().forEach((change) => {
             if (change.type !== 'added') return;
             const pktId = change.doc.id;
@@ -708,18 +740,17 @@ export class NetworkManager {
             }
 
             const docData = change.doc.data();
-            const createdObj = docData.createdAt as { toMillis?: () => number } | undefined;
-            const createdMs = createdObj && typeof createdObj.toMillis === 'function' ? createdObj.toMillis() : nowMs;
             const fromUid = String(docData.fromUid ?? '');
             const payload = docData.data as ReliablePacket | undefined;
 
             // Delete consumed relay doc immediately to keep Firestore clean & low-cost
             deleteDoc(doc(db, 'rooms', roomInfo.id, 'relay', pktId)).catch(() => {});
 
+            // Discard pre-existing leftover packets on room join without comparing skewed local vs server clocks
+            if (isInitial) return;
             if (!payload || !payload.t || fromUid === this.uid) return;
-            if (nowMs - createdMs > RELAY_MAX_AGE_MS && createdMs < this.attachedAtMs) return;
 
-            this.callbacks.onReliable(payload, fromUid);
+            this.dispatchIncomingReliable(payload, fromUid);
           });
         },
         (error) => handleFirestoreError(error, OperationType.LIST, `rooms/${roomInfo.id}/relay`),
@@ -742,7 +773,7 @@ export class NetworkManager {
     }
 
     // 6) Periodic RTT ping probe over WebRTC DataChannel
-    this.pingTimer = window.setInterval(() => this.sendPingProbes(), 1500);
+    this.pingTimer = window.setInterval(() => this.sendPingProbes(), PING_INTERVAL_MS);
 
     // 7) Lightweight presence heartbeat (every 10s) to keep active slots fresh
     this.heartbeatTimer = window.setInterval(() => {
@@ -826,18 +857,41 @@ export class NetworkManager {
     this.refreshTransportStatus();
   }
 
-  private isPosChannelOpen(peerUid: string): boolean {
+  private isChannelHealthy(peerUid: string, dc: RTCDataChannel | null): boolean {
     const link = this.peers.get(peerUid);
-    if (!link || !link.posChannel || link.posChannel.readyState !== 'open') return false;
+    if (!link || !dc || dc.readyState !== 'open') return false;
     const s = link.pc.connectionState;
-    return s !== 'failed' && s !== 'closed' && s !== 'disconnected';
+    if (s === 'failed' || s === 'closed' || s === 'disconnected') return false;
+    const now = Date.now();
+    const lastRx = this.lastWebRtcRxAt.get(peerUid) ?? 0;
+    if (now - link.createdAtMs > WEBRTC_RX_STALE_MS && now - lastRx > WEBRTC_RX_STALE_MS) {
+      return false;
+    }
+    return true;
+  }
+
+  private isPosChannelOpen(peerUid: string): boolean {
+    return this.isChannelHealthy(peerUid, this.peers.get(peerUid)?.posChannel ?? null);
   }
 
   private isEvtChannelOpen(peerUid: string): boolean {
-    const link = this.peers.get(peerUid);
-    if (!link || !link.evtChannel || link.evtChannel.readyState !== 'open') return false;
-    const s = link.pc.connectionState;
-    return s !== 'failed' && s !== 'closed' && s !== 'disconnected';
+    return this.isChannelHealthy(peerUid, this.peers.get(peerUid)?.evtChannel ?? null);
+  }
+
+  private rememberReliablePid(pid: string): boolean {
+    if (this.processedReliablePids.has(pid)) return false;
+    this.processedReliablePids.add(pid);
+    if (this.processedReliablePids.size > 400) {
+      const oldest = this.processedReliablePids.values().next().value;
+      if (oldest) this.processedReliablePids.delete(oldest);
+    }
+    return true;
+  }
+
+  private dispatchIncomingReliable(pkt: ReliablePacket, fromUid: string): void {
+    const maybePid = (pkt as { pid?: string }).pid;
+    if (maybePid && !this.rememberReliablePid(maybePid)) return;
+    this.callbacks.onReliable(pkt, fromUid);
   }
 
   private async createPeerLink(peerUid: string, isOfferer: boolean): Promise<PeerLink> {
@@ -892,6 +946,7 @@ export class NetworkManager {
       };
       dc.onmessage = (ev) => {
         try {
+          this.lastWebRtcRxAt.set(peerUid, Date.now());
           const pkt = JSON.parse(String(ev.data)) as PosPacket;
           if (pkt && pkt.t === 'pos' && pkt.u !== this.uid) {
             this.callbacks.onRemotePos(pkt);
@@ -906,6 +961,7 @@ export class NetworkManager {
       link.evtChannel = dc;
       dc.onopen = () => {
         link.connected = true;
+        this.lastWebRtcRxAt.set(peerUid, Date.now());
         this.peerRetryAfter.delete(peerUid);
         this.refreshTransportStatus();
         if (this.isHost && this.getWelcomeData) {
@@ -925,6 +981,7 @@ export class NetworkManager {
       };
       dc.onmessage = (ev) => {
         try {
+          this.lastWebRtcRxAt.set(peerUid, Date.now());
           const pkt = JSON.parse(String(ev.data)) as ReliablePacket;
           if (!pkt || !pkt.t) return;
 
@@ -942,7 +999,7 @@ export class NetworkManager {
             return;
           }
 
-          this.callbacks.onReliable(pkt, peerUid);
+          this.dispatchIncomingReliable(pkt, peerUid);
         } catch {
           // Ignore malformed packet
         }
@@ -1156,36 +1213,45 @@ export class NetworkManager {
 
   public sendReliable(pkt: ReliablePacket): void {
     if (!this.roomId || !this.uid) return;
-    this.broadcastReliableRaw(JSON.stringify(pkt));
 
-    // Zero-drop fallback: relay critical reliable packets via Firestore to any peer without an open DataChannel
-    if (!RELAYABLE_KINDS.has(pkt.t)) return;
+    const isDualSend = DUAL_SEND_KINDS.has(pkt.t);
+    const enriched: ReliablePacket =
+      isDualSend && !(pkt as { pid?: string }).pid
+        ? ({ ...pkt, pid: makePacketId(this.uid) } as ReliablePacket)
+        : pkt;
 
-    const disconnectedTargets: string[] = [];
-    if (pkt.t === 'hit') {
-      const targetUid = pkt.target.startsWith('bot-') ? this.room?.hostId : pkt.target;
-      if (targetUid && targetUid !== this.uid && !this.isEvtChannelOpen(targetUid)) {
-        disconnectedTargets.push(targetUid);
+    // 1) Always try low-latency WebRTC DataChannel first
+    this.broadcastReliableRaw(JSON.stringify(enriched));
+
+    // 2) Firestore relay: ALWAYS send critical hit/kill/respawn (deduplicated via pid),
+    // and send other reliable events to any peer whose WebRTC channel is not healthy.
+    if (!RELAYABLE_KINDS.has(enriched.t)) return;
+
+    const targets: string[] = [];
+    if (enriched.t === 'hit') {
+      const targetUid = enriched.target.startsWith('bot-') ? this.room?.hostId : enriched.target;
+      if (targetUid && targetUid !== this.uid) {
+        targets.push(targetUid);
       }
     } else {
       for (const p of this.knownPlayers) {
         if (p.uid === this.uid) continue;
-        if (!this.isEvtChannelOpen(p.uid)) {
-          disconnectedTargets.push(p.uid);
+        if (isDualSend || !this.isEvtChannelOpen(p.uid)) {
+          targets.push(p.uid);
         }
       }
     }
 
-    if (disconnectedTargets.length === 0) return;
+    if (targets.length === 0) return;
 
-    const cleanPayload = sanitizePacketForFirestore(pkt);
+    const cleanPayload = sanitizePacketForFirestore(enriched);
     const roomId = this.roomId;
-    for (const toUid of disconnectedTargets) {
+    for (const toUid of targets) {
       addDoc(collection(db, 'rooms', roomId, 'relay'), {
         roomId,
         fromUid: this.uid,
         toUid,
-        kind: pkt.t,
+        kind: enriched.t,
         data: cleanPayload,
         createdAt: serverTimestamp(),
       }).catch(() => {
@@ -1360,6 +1426,8 @@ export class NetworkManager {
     this.unsubs = [];
     this.processedSignals.clear();
     this.processedRelayIds.clear();
+    this.processedReliablePids.clear();
+    this.lastWebRtcRxAt.clear();
     this.pendingIce.clear();
     this.peerRetryAfter.clear();
     this.peerSeenTracker.clear();
